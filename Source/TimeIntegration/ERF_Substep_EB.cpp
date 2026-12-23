@@ -4,13 +4,29 @@
 
 using namespace amrex;
 
+namespace {
+/**
+ * Volume-weighted average of a cell-centered value onto the z-face between two cells.
+ * Returns the open cell's value when the other is covered, and zero when both are.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real eb_face_avg (Real phi_lo, Real phi_hi, Real alpha_lo, Real alpha_hi) noexcept
+{
+    Real asum = alpha_lo + alpha_hi;
+    return (asum > zero) ? (alpha_lo * phi_lo + alpha_hi * phi_hi) / asum : zero;
+}
+}
+
 /**
  * Function for computing the fast RHS with Embedded Boundaries (EB) and flat/constant-dz mesh.
  *
- * This is the EB analogue of erf_substep_NS.  All cell/face updates are guarded by
- * the appropriate EB volume-fraction arrays so that covered cells and faces are not
- * modified.  The caller (acoustic_substepping_fun in ERF_TI_substep_fun.H) is
- * responsible for calling redistribute_term on the per-substep increment afterwards.
+ * EB analogue of erf_substep_NS. Covered cells and faces are not modified, and the vertical
+ * flux divergence is the cut-cell form (a^z_{k+1} F_{k+1} - a^z_k F_k) / (alpha_k dz).
+ *
+ * The bottom face of a column (cell below covered) has zero area, so it is an identity row in
+ * the solve and its W'' is evaluated explicitly afterwards.
+ *
+ * NOTE: state redistribution is not applied yet.
  *
  * @param[in   ]  step  which fast time step within each Runge-Kutta step
  * @param[in   ]  nrk   which Runge-Kutta step
@@ -33,7 +49,6 @@ using namespace amrex;
  * @param[in   ]  zmom_src source terms for z-momentum
  * @param[in   ]  geom container for geometric information
  * @param[in   ]  gravity magnitude of gravity
- * @param[in   ]  stretched_dz_d cell thicknesses (constant-dz path uses dz_ptr[k] = 1/dzi)
  * @param[in   ]  dtau fast time step
  * @param[in   ]  beta_s coefficient for implicit fraction of the solve
  * @param[in   ]  facinv inverse factor for time-averaging the momenta
@@ -42,7 +57,7 @@ using namespace amrex;
  * @param[inout]  fr_as_fine YAFluxRegister at level l-1 / l interface
  * @param[in   ]  l_use_moisture whether moisture is active
  * @param[in   ]  l_reflux should we add fluxes to the FluxRegisters?
- * @param[in   ]  sinesq_stag_d Rayleigh damping profile (nullptr if not used)
+ * @param[in   ]  sinesq_stag_d Rayleigh damping profile on the w-faces (nullptr if not used)
  * @param[in   ]  l_damp_coef Rayleigh damping coefficient
  * @param[in   ]  ebfact EB factories (cell-centered and staggered)
  */
@@ -66,7 +81,7 @@ void erf_substep_EB (int step, int nrk,
                      const MultiFab& zmom_src,
                      const Geometry geom,
                      const Real gravity,
-                     amrex::Gpu::DeviceVector<amrex::Real>& stretched_dz_d,
+                     amrex::Gpu::DeviceVector<amrex::Real>& /*stretched_dz_d*/,
                      const Real dtau, const Real beta_s,
                      const Real facinv,
                      Vector<std::unique_ptr<MultiFab>>& mapfac,
@@ -98,8 +113,11 @@ void erf_substep_EB (int step, int nrk,
 
     Real dxi = dxInv[0];
     Real dyi = dxInv[1];
+    Real dzi = dxInv[2]; // EB is always constant dz
 
-    auto dz_ptr = stretched_dz_d.data();
+    const Box& domain = geom.Domain();
+    auto const domlo  = lbound(domain);
+    auto const domhi  = ubound(domain);
 
     const auto& ba = S_stage_data[IntVars::cons].boxArray();
     const auto& dm = S_stage_data[IntVars::cons].DistributionMap();
@@ -107,14 +125,16 @@ void erf_substep_EB (int step, int nrk,
     MultiFab Delta_rho_theta(        ba                , dm, 1, 1);
     MultiFab Delta_rho_w    (convert(ba,IntVect(0,0,1)), dm, 1, IntVect(1,1,0));
 
+    // rho'' at the start of the substep, for the explicit W'' at the bottom face of a column
+    // (S_prev and S_data are the same data for step > 0, so it must be saved here)
+    MultiFab Delta_rho      (        ba                , dm, 1, 0);
+
     MultiFab     coeff_A_mf(fast_coeffs, make_alias, 0, 1);
     MultiFab inv_coeff_B_mf(fast_coeffs, make_alias, 1, 1);
     MultiFab     coeff_C_mf(fast_coeffs, make_alias, 2, 1);
     MultiFab     coeff_P_mf(fast_coeffs, make_alias, 3, 1);
     MultiFab     coeff_Q_mf(fast_coeffs, make_alias, 4, 1);
 
-    const    Array<Real,AMREX_SPACEDIM> grav{zero, zero, -gravity};
-    const GpuArray<Real,AMREX_SPACEDIM> grav_gpu{grav[0], grav[1], grav[2]};
 
     MultiFab extrap(S_data[IntVars::cons].boxArray(),S_data[IntVars::cons].DistributionMap(),1,1);
     MultiFab temp_rhs(S_stage_data[IntVars::zmom].boxArray(),S_stage_data[IntVars::zmom].DistributionMap(),2,0);
@@ -176,6 +196,13 @@ void erf_substep_EB (int step, int nrk,
 
                 lagged_arr(i,j,k) = prev_drho_theta(i,j,k);
             }
+        });
+
+        const Array4<Real>& prev_drho = Delta_rho.array(mfi);
+        ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            prev_drho(i,j,k) = (flag_c(i,j,k).isCovered()) ? zero
+                             : prev_cons(i,j,k,Rho_comp) - stage_cons(i,j,k,Rho_comp);
         });
 
         Box gtbz = mfi.nodaltilebox(2);
@@ -361,7 +388,6 @@ void erf_substep_EB (int step, int nrk,
         const Array4<const Real>& stage_ymom = S_stage_data[IntVars::ymom].const_array(mfi);
         const Array4<const Real>& stage_zmom = S_stage_data[IntVars::zmom].const_array(mfi);
         const Array4<const Real>& prim        = S_stage_prim.const_array(mfi);
-        const Array4<const Real>& qt_arr      = qt.const_array(mfi);
 
         const Array4<const Real>& prev_drho_theta = Delta_rho_theta.array(mfi);
 
@@ -394,7 +420,6 @@ void erf_substep_EB (int step, int nrk,
         const Array4<const Real> apz_c = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[2]->const_array(mfi) : Array4<const Real>{};
         const Array4<const Real> vfrac_c = (ebfact.get_const_factory())->getVolFrac().const_array(mfi);
         const Array4<const EBCellFlag>& flag_w = (ebfact.get_w_const_factory())->getMultiEBCellFlagFab()[mfi].const_array();
-        const Array4<const Real> vfrac_w = (ebfact.get_w_const_factory())->getVolFrac().const_array(mfi);
 
         // Per-column first uncovered w-face index (terrain-only EB)
         const Array4<const int> k_terr = ebfact.get_k_terrain().const_array(mfi);
@@ -469,92 +494,76 @@ void erf_substep_EB (int step, int nrk,
             }
         });
 
-        // EB: shrink domain only at the top
         Box bx_shrunk_in_k = bx;
+        int klo = tbz.smallEnd(2);
         int khi = tbz.bigEnd(2);
+        bx_shrunk_in_k.setSmall(2,klo+1);
         bx_shrunk_in_k.setBig(2,khi-1);
-        // int klo = tbz.smallEnd(2);
-        // bx_shrunk_in_k.setSmall(2,klo+1);
 
         // *********************************************************************
-        // Build RHS for vertical tridiagonal solve (interior faces)
-        // EB: covered z-faces get RHS = 0 (identity row in make_fast_coeffs
-        //     already sets A=0, B=1, C=0 for those faces)
+        // RHS of the vertical tridiagonal system on the interior faces
+        //
+        // Only faces with an open cell on both sides are solved for.  All other faces are
+        // identity rows in make_fast_coeffs_EB (A = C = 0, B = 1) and get RHS = 0:
+        //   - covered z-faces;
+        //   - the bottom face of a column (cell k-1 covered), whose W'' is set explicitly below.
         // *********************************************************************
         ParallelFor(bx_shrunk_in_k, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            // EB: covered z-face --> leave RHS = 0 (consistent with identity coefficients)
-            if (flag_w(i,j,k).isCovered()) {
+            RHS_a(i,j,k) = zero;
 
-                RHS_a(i,j,k) = zero;
-                
-            } else {
-
-                Real theta_t_hi = ( vfrac_c(i,j,k  ) * prim(i,j,k  ,PrimTheta_comp) 
-                                  + vfrac_c(i,j,k+1) * prim(i,j,k+1,PrimTheta_comp) ) 
-                                / (vfrac_c(i,j,k  ) + vfrac_c(i,j,k+1));
-
-                Real Omega_kp1 = prev_zmom(i,j,k+1) - stage_zmom(i,j,k+1);
-                Real Omega_k   = prev_zmom(i,j,k  ) - stage_zmom(i,j,k  );
-                Real old_drho_k = prev_cons(i,j,k,Rho_comp) - stage_cons(i,j,k,Rho_comp);
-
-                Real apz_kp1 = l_singlevalued ? apz_c(i,j,k+1) : one;
-                Real apz_k   = l_singlevalued ? apz_c(i  ,j,k) : one;
-
-                Real dz_inv = one / dz_ptr[k];
-
-                Real R0_tmp = zero;
-                Real R1_tmp = zero;
-
-                // Interpolate the vertical pressure gradient
-                if (!flag_c(i,j,k).isCovered() && !flag_c(i,j,k-1).isCovered()) {
-                    
-
-                    Real wt_lo = vfrac_c(i,j,k-1) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
-                    Real wt_hi = vfrac_c(i,j,k  ) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
-
-                    Real coeff_P = coeffP_a(i,j,k);
-                    Real coeff_Q = coeffQ_a(i,j,k);
-
-                    Real theta_t_lo  = ( vfrac_c(i,j,k-2) * prim(i,j,k-2,PrimTheta_comp) 
-                                       + vfrac_c(i,j,k-1) * prim(i,j,k-1,PrimTheta_comp) ) 
-                                       / (vfrac_c(i,j,k-2) + vfrac_c(i,j,k-1));
-                    Real theta_t_mid = wt_lo * prim(i,j,k-1,PrimTheta_comp) + wt_hi * prim(i,j,k  ,PrimTheta_comp);
-
-                    Real Omega_km1 = prev_zmom(i,j,k-1) - stage_zmom(i,j,k-1);
-
-                    Real old_drho_km1 = prev_cons(i,j,k-1,Rho_comp) - stage_cons(i,j,k-1,Rho_comp);
-
-                    R0_tmp = coeff_P * prev_drho_theta(i,j,k) + coeff_Q * prev_drho_theta(i,j,k-1)
-                            - gravity * ( wt_hi * old_drho_k   + wt_lo * old_drho_km1 );
-                    
-                    Real apz_km1 = l_singlevalued ? apz_c(i,j,k-1) : one;
-
-                    R1_tmp =  wt_hi * gravity * ( temp_rhs_arr(i,j,k  ,Rho_comp) - slow_rhs_cons(i,j,k  ,Rho_comp) 
-                                                + beta_1 * dz_inv / vfrac_w(i,j,k) * ( apz_kp1 * Omega_kp1 - apz_k * Omega_k ) )                                    
-                            + wt_lo * gravity * ( temp_rhs_arr(i,j,k-1,Rho_comp) - slow_rhs_cons(i,j,k-1,Rho_comp)
-                                            + beta_1 * dz_inv / vfrac_w(i,j,k-1) * ( apz_k * Omega_k - apz_km1 * Omega_km1 ) )
-                            + coeff_P * (slow_rhs_cons(i,j,k  ,RhoTheta_comp) - temp_rhs_arr(i,j,k  ,RhoTheta_comp)
-                                        - beta_1 * dz_inv / vfrac_w(i,j,k  ) * ( apz_kp1 * Omega_kp1 * theta_t_hi 
-                                                                               - apz_k   * Omega_k   * theta_t_mid ) )
-                            + coeff_Q * (slow_rhs_cons(i,j,k-1,RhoTheta_comp) - temp_rhs_arr(i,j,k-1,RhoTheta_comp)
-                                        - beta_1 * dz_inv / vfrac_w(i,j,k-1) * ( apz_k   * Omega_k   * theta_t_mid 
-                                                                               - apz_km1 * Omega_km1 * theta_t_lo ) );
-                } else {
-                    
-                    Real theta_t_mid  = prim(i,j,k,PrimTheta_comp);
-                    
-                    R0_tmp = prev_drho_theta(i,j,k) - gravity * old_drho_k;
-
-                    R1_tmp = gravity * ( temp_rhs_arr(i,j,k,Rho_comp) - slow_rhs_cons(i,j,k,Rho_comp)  
-                                            + beta_1 * dz_inv / vfrac_w(i,j,k) * ( apz_kp1 * Omega_kp1 - apz_k * Omega_k ) )                                    
-                            + (slow_rhs_cons(i,j,k  ,RhoTheta_comp) - temp_rhs_arr(i,j,k  ,RhoTheta_comp)
-                                        - beta_1 * dz_inv / vfrac_w(i,j,k  ) * ( apz_kp1 * Omega_kp1 * theta_t_hi 
-                                                                                - apz_k  * Omega_k   * theta_t_mid ) );
-                }
-
-                RHS_a(i,j,k) = Omega_k + dtau * (slow_rhs_rho_w(i,j,k) + R0_tmp + dtau * beta_2 * R1_tmp + zmom_src_arr(i,j,k));
+            if (flag_w(i,j,k).isCovered() || flag_c(i,j,k).isCovered() || flag_c(i,j,k-1).isCovered()) {
+                return;
             }
+
+            Real coeff_P = coeffP_a(i,j,k);
+            Real coeff_Q = coeffQ_a(i,j,k);
+
+            // Face weight of the cell above (k); 1-lam is that of the cell below (k-1)
+            Real lam = vfrac_c(i,j,k) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
+
+            // Volume-weighted theta^t on faces k-1, k, k+1
+            Real theta_t_lo  = eb_face_avg(prim(i,j,k-2,PrimTheta_comp), prim(i,j,k-1,PrimTheta_comp),
+                                           vfrac_c(i,j,k-2), vfrac_c(i,j,k-1));
+            Real theta_t_mid = (one-lam) * prim(i,j,k-1,PrimTheta_comp) + lam * prim(i,j,k,PrimTheta_comp);
+            Real theta_t_hi  = eb_face_avg(prim(i,j,k  ,PrimTheta_comp), prim(i,j,k+1,PrimTheta_comp),
+                                           vfrac_c(i,j,k  ), vfrac_c(i,j,k+1));
+
+            Real Omega_kp1 = prev_zmom(i,j,k+1) - stage_zmom(i,j,k+1);
+            Real Omega_k   = prev_zmom(i,j,k  ) - stage_zmom(i,j,k  );
+            Real Omega_km1 = prev_zmom(i,j,k-1) - stage_zmom(i,j,k-1);
+
+            Real old_drho_k   = prev_cons(i,j,k  ,Rho_comp) - stage_cons(i,j,k  ,Rho_comp);
+            Real old_drho_km1 = prev_cons(i,j,k-1,Rho_comp) - stage_cons(i,j,k-1,Rho_comp);
+
+            Real apz_km1 = l_singlevalued ? apz_c(i,j,k-1) : one;
+            Real apz_k   = l_singlevalued ? apz_c(i,j,k  ) : one;
+            Real apz_kp1 = l_singlevalued ? apz_c(i,j,k+1) : one;
+
+            // Cut-cell divergence of the explicit vertical fluxes W''^tau and W''^tau thetahat^t
+            // in cells k and k-1
+            Real divW_k     = dzi / vfrac_c(i,j,k  ) * ( apz_kp1 * Omega_kp1 - apz_k   * Omega_k   );
+            Real divW_km1   = dzi / vfrac_c(i,j,k-1) * ( apz_k   * Omega_k   - apz_km1 * Omega_km1 );
+            Real divWth_k   = dzi / vfrac_c(i,j,k  ) * ( apz_kp1 * Omega_kp1 * theta_t_hi
+                                                       - apz_k   * Omega_k   * theta_t_mid );
+            Real divWth_km1 = dzi / vfrac_c(i,j,k-1) * ( apz_k   * Omega_k   * theta_t_mid
+                                                       - apz_km1 * Omega_km1 * theta_t_lo  );
+
+            // R^(0)
+            Real R0_tmp = coeff_P * prev_drho_theta(i,j,k) + coeff_Q * prev_drho_theta(i,j,k-1)
+                        - gravity * ( lam * old_drho_k + (one-lam) * old_drho_km1 );
+
+            // R^(1) (temp_rhs holds R^xy here)
+            Real R1_tmp =       lam  * gravity * ( temp_rhs_arr(i,j,k  ,Rho_comp) + beta_1 * divW_k
+                                                 - slow_rhs_cons(i,j,k  ,Rho_comp) )
+                        + (one-lam)  * gravity * ( temp_rhs_arr(i,j,k-1,Rho_comp) + beta_1 * divW_km1
+                                                 - slow_rhs_cons(i,j,k-1,Rho_comp) )
+                        + coeff_P * ( slow_rhs_cons(i,j,k  ,RhoTheta_comp) - temp_rhs_arr(i,j,k  ,RhoTheta_comp)
+                                    - beta_1 * divWth_k )
+                        + coeff_Q * ( slow_rhs_cons(i,j,k-1,RhoTheta_comp) - temp_rhs_arr(i,j,k-1,RhoTheta_comp)
+                                    - beta_1 * divWth_km1 );
+
+            RHS_a(i,j,k) = Omega_k + dtau * (slow_rhs_rho_w(i,j,k) + R0_tmp + dtau * beta_2 * R1_tmp + zmom_src_arr(i,j,k));
         }); // bx_shrunk_in_k
 
         Box b2d = tbz;
@@ -563,78 +572,62 @@ void erf_substep_EB (int step, int nrk,
         auto const lo = lbound(bx);
         auto const hi = ubound(bx);
 
-        // Boundary faces (domain lo/hi of tile)
+        // Bottom and top faces of the box, as in erf_substep_NS: on a box face inside the domain,
+        // w = w_old + dtau * slow_rhs; at the domain bottom and top the row is zero (W'' = 0 at the
+        // ground and at a wall, W''_top = W''_top-1 for outflow, as set in make_fast_coeffs_EB)
         ParallelFor(b2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
         {
-            // if (flag_w(i,j,lo.z).isCovered()) {
-            //     RHS_a(i,j,lo.z) = zero;
-            // } else {
-            //     RHS_a(i,j,lo.z) = prev_zmom(i,j,lo.z) - stage_zmom(i,j,lo.z)
-            //                      + dtau * slow_rhs_rho_w(i,j,lo.z)
-            //                      + dtau * zmom_src_arr(i,j,lo.z);
-            // }
+            RHS_a(i,j,lo.z) = (lo.z == domlo.z || flag_w(i,j,lo.z).isCovered())
+                            ? zero
+                            : prev_zmom(i,j,lo.z) - stage_zmom(i,j,lo.z)
+                            + dtau * slow_rhs_rho_w(i,j,lo.z)
+                            + dtau * zmom_src_arr(i,j,lo.z);
 
-            if (flag_w(i,j,hi.z+1).isCovered()) {
-                RHS_a(i,j,hi.z+1) = zero;
-            } else {
-                RHS_a(i,j,hi.z+1) = prev_zmom(i,j,hi.z+1) - stage_zmom(i,j,hi.z+1)
-                                   + dtau * slow_rhs_rho_w(i,j,hi.z+1)
-                                   + dtau * zmom_src_arr(i,j,hi.z+1);
-            }
+            RHS_a(i,j,hi.z+1) = (hi.z == domhi.z || flag_w(i,j,hi.z+1).isCovered())
+                              ? zero
+                              : prev_zmom(i,j,hi.z+1) - stage_zmom(i,j,hi.z+1)
+                              + dtau * slow_rhs_rho_w(i,j,hi.z+1)
+                              + dtau * zmom_src_arr(i,j,hi.z+1);
         }); // b2d
 
         // *********************************************************************
-        // Tridiagonal solve for w — variable-length columns (terrain-only EB)
+        // Tridiagonal solve for W'' -- variable-length columns (terrain-only EB)
         //
-        // Each column starts from k_terr(i,j,0) = first uncovered w-face.
-        // Below that index, soln_a is zero-initialized and cur_zmom is
-        // left at stage_zmom (unchanged).  Identity rows in make_fast_coeffs
-        // (A=0, B=1, C=0 for covered faces) decouple the covered region,
-        // so the partial-range solve is mathematically exact.
+        // Each column starts from its first uncovered w-face, k_terr(i,j,0), clamped to this box.
+        // The rows below it are identity rows with RHS = 0, so soln (zero-initialized) is zero
+        // there and starting lower (the tile-wide minimum on the CPU) gives the same result.
+        // inv_coeffB holds the inverse of the pivots of the LU factorization.
         // *********************************************************************
 #ifdef AMREX_USE_GPU
         ParallelFor(b2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
         {
-            int k_start = k_terr(i,j,lo.z);
+            int k_start = amrex::max(k_terr(i,j,0), lo.z);
 
-            // Fully covered column — soln already zero-initialised
+            // Fully covered column -- soln is already zero
             if (k_start > hi.z+1) { return; }
 
-            // Forward substitution from k_start
             soln_a(i,j,k_start) = RHS_a(i,j,k_start) * inv_coeffB_a(i,j,k_start);
-            cur_zmom(i,j,k_start) = stage_zmom(i,j,k_start) + soln_a(i,j,k_start);
-
             for (int k = k_start+1; k <= hi.z+1; k++) {
                 soln_a(i,j,k) = (RHS_a(i,j,k) - coeffA_a(i,j,k)*soln_a(i,j,k-1)) * inv_coeffB_a(i,j,k);
             }
-
-            cur_zmom(i,j,hi.z+1) = stage_zmom(i,j,hi.z+1) + soln_a(i,j,hi.z+1);
-
-            // Back substitution down to k_start
             for (int k = hi.z; k >= k_start; k--) {
                 soln_a(i,j,k) -= (coeffC_a(i,j,k) * inv_coeffB_a(i,j,k)) * soln_a(i,j,k+1);
-                cur_zmom(i,j,k) = stage_zmom(i,j,k) + soln_a(i,j,k);
             }
         }); // b2d
 #else
-        // CPU path: use tile-wide k_min to preserve SIMD vectorisation.
-        // Columns with k_min <= k < k_terr(i,j) pass through identity rows
-        // (A=0, B=1, C=0, RHS=0) which naturally produce soln=0.
         int k_min = hi.z + 2; // sentinel
         for (int j = lo.y; j <= hi.y; ++j) {
             for (int i = lo.x; i <= hi.x; ++i) {
-                k_min = std::min(k_min, k_terr(i,j,lo.z));
+                k_min = std::min(k_min, std::max(k_terr(i,j,0), lo.z));
             }
         }
         if (k_min <= hi.z+1) {
-            // Forward substitution — first level
             for (int j = lo.y; j <= hi.y; ++j) {
                 AMREX_PRAGMA_SIMD
                 for (int i = lo.x; i <= hi.x; ++i) {
                     soln_a(i,j,k_min) = RHS_a(i,j,k_min) * inv_coeffB_a(i,j,k_min);
                 }
             }
-            // Forward substitution — remaining levels
             for (int k = k_min+1; k <= hi.z+1; ++k) {
                 for (int j = lo.y; j <= hi.y; ++j) {
                     AMREX_PRAGMA_SIMD
@@ -643,68 +636,143 @@ void erf_substep_EB (int step, int nrk,
                     }
                 }
             }
-            // Update top boundary
-            for (int j = lo.y; j <= hi.y; ++j) {
-                AMREX_PRAGMA_SIMD
-                for (int i = lo.x; i <= hi.x; ++i) {
-                    cur_zmom(i,j,hi.z+1) = stage_zmom(i,j,hi.z+1) + soln_a(i,j,hi.z+1);
-                }
-            }
-            // Back substitution
             for (int k = hi.z; k >= k_min; --k) {
                 for (int j = lo.y; j <= hi.y; ++j) {
                     AMREX_PRAGMA_SIMD
                     for (int i = lo.x; i <= hi.x; ++i) {
                         soln_a(i,j,k) -= (coeffC_a(i,j,k) * inv_coeffB_a(i,j,k)) * soln_a(i,j,k+1);
-                        cur_zmom(i,j,k) = stage_zmom(i,j,k) + soln_a(i,j,k);
                     }
                 }
             }
         } // k_min <= hi.z+1
 #endif
 
-        if (l_rayleigh_impl_for_w) {
-            ParallelFor(bx_shrunk_in_k, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-            {
-                if (vfrac_w(i,j,k) > zero) {
-                    Real damping_coeff = l_damp_coef * dtau * sinesq_stag_d[k];
-                    cur_zmom(i,j,k) /= (one + damping_coeff);
+        // (rho w) at the end of the substep on the open faces (covered faces keep their value)
+        ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            if (!flag_w(i,j,k).isCovered()) {
+                cur_zmom(i,j,k) = stage_zmom(i,j,k) + soln_a(i,j,k);
+                // Every face but the ground, as in erf_substep_NS
+                if (l_rayleigh_impl_for_w && k > domlo.z) {
+                    cur_zmom(i,j,k) /= (one + l_damp_coef * dtau * sinesq_stag_d[k]);
                 }
-            });
-        }
+            }
+        });
 
         // *********************************************************************
-        // Update rho and (rho theta) from vertical fluxes
-        // EB: guarded by vfrac_w for fluxes, vfrac_c for cell update
+        // Update rho'' and Theta'' with the cut-cell vertical flux divergence
+        //
+        //   (a^z_{k+1} F_{k+1} - a^z_k F_k) / (alpha_k dz),  F = W''^{tau+beta} (thetahat^t)
+        //
+        // with the same volume-weighted thetahat^t as the tridiagonal system
         // *********************************************************************
         const Array4<Real>& prev_drho_w = Delta_rho_w.array(mfi);
         ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // EB: skip fully covered cells
-            if (vfrac_c(i,j,k) == zero) { return; }
+            if (flag_c(i,j,k).isCovered()) { return; }
 
             Real zflux_lo = beta_2 * soln_a(i,j,k  ) + beta_1 * prev_drho_w(i,j,k  );
             Real zflux_hi = beta_2 * soln_a(i,j,k+1) + beta_1 * prev_drho_w(i,j,k+1);
 
-            avg_zmom_arr(i,j,k) += facinv * zflux_lo / (mf_mx(i,j,0) * mf_my(i,j,0));
+            Real theta_t_lo = eb_face_avg(prim(i,j,k-1,PrimTheta_comp), prim(i,j,k  ,PrimTheta_comp),
+                                          vfrac_c(i,j,k-1), vfrac_c(i,j,k  ));
+            Real theta_t_hi = eb_face_avg(prim(i,j,k  ,PrimTheta_comp), prim(i,j,k+1,PrimTheta_comp),
+                                          vfrac_c(i,j,k  ), vfrac_c(i,j,k+1));
+
+            Real mfsq = mf_mx(i,j,0) * mf_my(i,j,0);
+
+            avg_zmom_arr(i,j,k) += facinv * zflux_lo / mfsq;
             if (l_reflux) {
-                (flx_arr[2])(i,j,k,0) =        zflux_lo / (mf_mx(i,j,0) * mf_my(i,j,0));
-                (flx_arr[2])(i,j,k,1) = (flx_arr[2])(i,j,k,0) * myhalf * (prim(i,j,k) + prim(i,j,k-1));
+                (flx_arr[2])(i,j,k,0) = zflux_lo / mfsq;
+                (flx_arr[2])(i,j,k,1) = (flx_arr[2])(i,j,k,0) * theta_t_lo;
             }
 
             if (k == vbx_hi.z) {
-                avg_zmom_arr(i,j,k+1) += facinv * zflux_hi / (mf_mx(i,j,0) * mf_my(i,j,0));
+                avg_zmom_arr(i,j,k+1) += facinv * zflux_hi / mfsq;
                 if (l_reflux) {
-                    (flx_arr[2])(i,j,k+1,0) =          zflux_hi / (mf_mx(i,j,0) * mf_my(i,j,0));
-                    (flx_arr[2])(i,j,k+1,1) = (flx_arr[2])(i,j,k+1,0) * myhalf * (prim(i,j,k) + prim(i,j,k+1));
+                    (flx_arr[2])(i,j,k+1,0) = zflux_hi / mfsq;
+                    (flx_arr[2])(i,j,k+1,1) = (flx_arr[2])(i,j,k+1,0) * theta_t_hi;
                 }
             }
 
-            Real dz_inv = one / dz_ptr[k];
-            temp_rhs_arr(i,j,k,Rho_comp     ) += dz_inv * ( zflux_hi - zflux_lo );
-            temp_rhs_arr(i,j,k,RhoTheta_comp) += myhalf * dz_inv * ( zflux_hi * (prim(i,j,k) + prim(i,j,k+1))
-                                                                     - zflux_lo * (prim(i,j,k) + prim(i,j,k-1)) );
+            Real apz_k   = l_singlevalued ? apz_c(i,j,k  ) : one;
+            Real apz_kp1 = l_singlevalued ? apz_c(i,j,k+1) : one;
+
+            Real fac = dzi / vfrac_c(i,j,k);
+            temp_rhs_arr(i,j,k,Rho_comp     ) += fac * ( apz_kp1 * zflux_hi              - apz_k * zflux_lo              );
+            temp_rhs_arr(i,j,k,RhoTheta_comp) += fac * ( apz_kp1 * zflux_hi * theta_t_hi - apz_k * zflux_lo * theta_t_lo );
         });
+
+        // *********************************************************************
+        // Bottom face of a column whose cell below is covered.
+        // The face has zero area, so its W'' enters no other row, and it is evaluated explicitly
+        // from Theta'' and rho'' at tau + beta, with Theta''_{k-1} := 2 Theta''_k - Theta''_{k+1}
+        // and lambda_k = 1:
+        //
+        //   W''^{tau+dtau}_k = W''^tau_k + dtau ( O_k Theta''_{k+1} + P_k Theta''_k - g rho''_k + R^{t,W}_k ),
+        //   O_k = -gamma R_d pi_k / dz,  P_k = gamma R_d pi_k / dz + N_k
+        //
+        // make_fast_coeffs_EB stores gamma R_d pi_k / dz in P and N_k in Q for this face.
+        // With erf.eb_cover_zero_area_faces = true this face is covered and nothing is done here.
+        // *********************************************************************
+        {
+        const Array4<const Real>& cc_src_arr = cc_src.const_array(mfi);
+        const Array4<const Real>& prev_drho  = Delta_rho.const_array(mfi);
+
+        ParallelFor(b2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
+        {
+            // On the bottom face of the box (k = lo.z) the box-face condition above applies instead
+            const int k = k_terr(i,j,0);
+            if (k <= lo.z || k > hi.z) { return; }
+            if (flag_w(i,j,k).isCovered() || flag_c(i,j,k).isCovered() || !flag_c(i,j,k-1).isCovered()) {
+                return;
+            }
+
+            // Theta'' and rho'' at tau + beta in cell kk, from the update above
+            auto theta_b = [=] (int kk) -> Real {
+                Real th_new = prev_drho_theta(i,j,kk) + dtau * ( slow_rhs_cons(i,j,kk,RhoTheta_comp)
+                                                               - temp_rhs_arr (i,j,kk,RhoTheta_comp)
+                                                               + cc_src_arr   (i,j,kk,RhoTheta_comp) );
+                return beta_1 * prev_drho_theta(i,j,kk) + beta_2 * th_new;
+            };
+            Real rho_new = prev_drho(i,j,k) + dtau * ( slow_rhs_cons(i,j,k,Rho_comp)
+                                                     - temp_rhs_arr (i,j,k,Rho_comp)
+                                                     + cc_src_arr   (i,j,k,Rho_comp) );
+            Real rho_b   = beta_1 * prev_drho(i,j,k) + beta_2 * rho_new;
+
+            Real qv_0 = (l_use_moisture) ? prim(i,j,k,PrimQ1_comp) : zero;
+            Real thm_0 = theta_b(k) * (one + RvOverRd*qv_0);
+
+            // Cell k+1 is not available at the top of the box or if covered: zero gradient
+            const bool use_kp1 = (k+1 <= hi.z) && !flag_c(i,j,k+1).isCovered();
+            Real thm_1 = thm_0;
+            if (use_kp1) {
+                Real qv_1 = (l_use_moisture) ? prim(i,j,k+1,PrimQ1_comp) : zero;
+                thm_1 = theta_b(k+1) * (one + RvOverRd*qv_1);
+            }
+
+            // As in the interior rows, the (1+q) normalization is in P and Q only
+            Real coeff_G = coeffP_a(i,j,k); // gamma R_d pi_k / dz / (1+q)
+            Real coeff_N = coeffQ_a(i,j,k); // N_k / (1+q)
+
+            Real fast_rhs_rho_w = - coeff_G * ( thm_1 - thm_0 )
+                                  + coeff_N * theta_b(k)
+                                  - gravity * rho_b;
+
+            Real new_drho_w = prev_drho_w(i,j,k)
+                            + dtau * ( fast_rhs_rho_w + slow_rhs_rho_w(i,j,k) + zmom_src_arr(i,j,k) );
+
+            // The flux loop above used soln_a(i,j,k) = 0 for this face; its area is zero, so only
+            // the time-averaged momentum needs the correction
+            Real mfsq = mf_mx(i,j,0) * mf_my(i,j,0);
+            avg_zmom_arr(i,j,k) += facinv * beta_2 * ( new_drho_w - soln_a(i,j,k) ) / mfsq;
+
+            cur_zmom(i,j,k) = stage_zmom(i,j,k) + new_drho_w;
+            if (l_rayleigh_impl_for_w) {
+                cur_zmom(i,j,k) /= (one + l_damp_coef * dtau * sinesq_stag_d[k]);
+            }
+        }); // b2d
+        }
 
         if (l_reflux) {
             int strt_comp_reflux = 0;
