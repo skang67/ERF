@@ -1,4 +1,8 @@
+/**
+ * \file ERF_ReadBndryPlanes.cpp
+ */
 #include "AMReX_Gpu.H"
+#include "ERF_Constants.H"
 #include "AMReX_ParmParse.H"
 #include <AMReX_PlotFileUtil.H>
 #include "ERF_ReadBndryPlanes.H"
@@ -12,12 +16,16 @@ using namespace amrex;
  * Return closest index (from lower) of value in vector
  */
 AMREX_FORCE_INLINE
-int closest_index (const Vector<Real>& vec, const Real value)
+int closest_index (const Vector<double>& vec, const double value)
 {
     auto const it = std::upper_bound(vec.begin(), vec.end(), value);
-    AMREX_ALWAYS_ASSERT(it != vec.end());
+    if (it == vec.end()) {
+        // A value equal to the last entry lies in the final interval
+        AMREX_ALWAYS_ASSERT(!vec.empty() && value <= vec.back());
+        return std::max(static_cast<int>(vec.size()) - 2, 0);
+    }
 
-    const int idx = std::distance(vec.begin(), it);
+    const int idx = static_cast<int>(std::distance(vec.begin(), it));
     return std::max(idx - 1, 0);
 }
 
@@ -52,10 +60,11 @@ void ReadBndryPlanes::define_level_data (int /*lev*/)
         auto ori = oit();
         if (ori.coordDir() < 2) {
 
-            m_data_n[ori]      = std::make_unique<PlaneVector>();
-            m_data_np1[ori]    = std::make_unique<PlaneVector>();
-            m_data_np2[ori]    = std::make_unique<PlaneVector>();
-            m_data_interp[ori] = std::make_unique<PlaneVector>();
+            m_data_n[ori]        = std::make_unique<PlaneVector>();
+            m_data_np1[ori]      = std::make_unique<PlaneVector>();
+            m_data_np2[ori]      = std::make_unique<PlaneVector>();
+            m_data_interp[ori]   = std::make_unique<PlaneVector>();
+            m_data_tendency[ori] = std::make_unique<PlaneVector>();
 
             const auto& lo = domain.loVect();
             const auto& hi = domain.hiVect();
@@ -63,13 +72,14 @@ void ReadBndryPlanes::define_level_data (int /*lev*/)
             IntVect plo(lo);
             IntVect phi(hi);
             const int normal = ori.coordDir();
-            plo[normal] = ori.isHigh() ? hi[normal] - (m_in_rad - 1) : -m_out_rad;
-            phi[normal] = ori.isHigh() ? hi[normal] + (m_out_rad   ) : (m_in_rad - 1);
+            plo[normal] = ori.isHigh() ? hi[normal] - (m_in_rad - 1) : lo[normal] - m_out_rad;
+            phi[normal] = ori.isHigh() ? hi[normal] + (m_out_rad   ) : lo[normal] + (m_in_rad - 1);
             const Box pbx(plo, phi);
             m_data_n[ori]->push_back(FArrayBox(pbx, ncomp));
             m_data_np1[ori]->push_back(FArrayBox(pbx, ncomp));
             m_data_np2[ori]->push_back(FArrayBox(pbx, ncomp));
             m_data_interp[ori]->push_back(FArrayBox(pbx, ncomp));
+            m_data_tendency[ori]->push_back(FArrayBox(pbx, ncomp));
         }
     }
 }
@@ -78,12 +88,17 @@ void ReadBndryPlanes::define_level_data (int /*lev*/)
  * Function in ReadBndryPlanes class for interpolating boundary
  * data in time.
  *
- * @param time Constant specifying the time for interpolation
+ * @param time_in Constant specifying the time for interpolation
  */
 Vector<std::unique_ptr<PlaneVector>>&
-ReadBndryPlanes::interp_in_time (const Real& time)
+ReadBndryPlanes::interp_in_time (const double& time_in)
 {
-    AMREX_ALWAYS_ASSERT(m_tn <= time && time <= m_tnp2);
+    // A restart that lands exactly on a boundary-plane time can request a time a few
+    // ULP outside [m_tn, m_tnp2] because per-level t_new drifts under subcycling.
+    // Tolerate that drift, then clamp into the valid window before interpolating.
+    const double eps  = 1.0e-8 * (m_tnp2 - m_tn);
+    AMREX_ALWAYS_ASSERT(m_tn - eps <= time_in && time_in <= m_tnp2 + eps);
+    const double time = std::min(std::max(time_in, m_tn), m_tnp2);
 
     //Print() << "interp_in_time at time " << time << " given " << m_tn << " " << m_tnp1 << " " << m_tnp2 << std::endl;
     //Print() << "m_tinterp " << m_tinterp << std::endl;
@@ -101,13 +116,15 @@ ReadBndryPlanes::interp_in_time (const Real& time)
             for (OrientationIter oit; oit != nullptr; ++oit) {
                 auto ori = oit();
                 if (ori.coordDir() < 2) {
-                    const int nlevels = m_data_n[ori]->size();
+                    const int nlevels = static_cast<int>(m_data_n[ori]->size());
                     for (int lev = 0; lev < nlevels; ++lev) {
                         const auto& datn   = (*m_data_n[ori])[lev];
                         const auto& datnp1 = (*m_data_np1[ori])[lev];
                         auto& dati = (*m_data_interp[ori])[lev];
-                        dati.linInterp<RunOn::Device>(
-                            datn, 0, datnp1, 0, m_tn, m_tnp1, m_tinterp, datn.box(), 0, dati.nComp());
+                        dati.linInterp<RunOn::Device>(datn, 0, datnp1, 0,
+                                                      static_cast<Real>(m_tn), static_cast<Real>(m_tnp1),
+                                                      static_cast<Real>(m_tinterp),
+                                                      datn.box(), 0, dati.nComp());
                     }
                 }
             }
@@ -115,20 +132,84 @@ ReadBndryPlanes::interp_in_time (const Real& time)
             for (OrientationIter oit; oit != nullptr; ++oit) {
                 auto ori = oit();
                 if (ori.coordDir() < 2) {
-                    const int nlevels = m_data_n[ori]->size();
+                    const int nlevels = static_cast<int>(m_data_n[ori]->size());
                     for (int lev = 0; lev < nlevels; ++lev) {
                         const auto& datnp1 = (*m_data_np1[ori])[lev];
                         const auto& datnp2 = (*m_data_np2[ori])[lev];
                         auto& dati = (*m_data_interp[ori])[lev];
-                        dati.linInterp<RunOn::Device>(
-                            datnp1, 0, datnp2, 0, m_tnp1, m_tnp2, m_tinterp, datnp1.box(), 0,
-                            dati.nComp());
+                        dati.linInterp<RunOn::Device>(datnp1, 0, datnp2, 0,
+                                                      static_cast<Real>(m_tnp1), static_cast<Real>(m_tnp2),
+                                                      static_cast<Real>(m_tinterp),
+                                                      datnp1.box(), 0, dati.nComp());
                     }
                 }
             }
         }
     }
     return m_data_interp;
+}
+
+/**
+ * Function in ReadBndryPlanes class for interpolating boundary
+ * data in time.
+ *
+ * @param time_in Constant specifying the time for interpolation
+ */
+Vector<std::unique_ptr<PlaneVector>>&
+ReadBndryPlanes::get_tendency (const double& time_in)
+{
+    // A restart that lands exactly on a boundary-plane time can request a time a few
+    // ULP outside [m_tn, m_tnp2] because per-level t_new drifts under subcycling.
+    // Tolerate that drift, then clamp into the valid window before interpolating.
+    const double eps  = 1.0e-8 * (m_tnp2 - m_tn);
+    AMREX_ALWAYS_ASSERT(m_tn - eps <= time_in && time_in <= m_tnp2 + eps);
+    const double time = std::min(std::max(time_in, m_tn), m_tnp2);
+
+    if (time < m_tnp1) {
+        Real idt = static_cast<Real>(1.0 / (m_tnp1 - m_tn));
+        for (OrientationIter oit; oit != nullptr; ++oit) {
+            auto ori = oit();
+            if (ori.coordDir() < 2) {
+                const int nlevels = static_cast<int>(m_data_n[ori]->size());
+                for (int lev = 0; lev < nlevels; ++lev) {
+                    auto& fabt = (*m_data_tendency[ori])[lev];
+                    Box bx     = fabt.box();
+                    int ncomp  = fabt.nComp();
+
+                    const auto& datt   = fabt.array();
+                    const auto& datn   = (*m_data_n[ori])[lev].array();
+                    const auto& datnp1 = (*m_data_np1[ori])[lev].array();
+                    ParallelFor(bx, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+                    {
+                        datt(i,j,k,n) = (datnp1(i,j,k,n) - datn(i,j,k,n)) * idt;
+                    });
+                }
+            }
+        }
+    } else {
+        Real idt = static_cast<Real>(1.0 / (m_tnp2 - m_tnp1));
+        for (OrientationIter oit; oit != nullptr; ++oit) {
+            auto ori = oit();
+            if (ori.coordDir() < 2) {
+                const int nlevels = static_cast<int>(m_data_n[ori]->size());
+                for (int lev = 0; lev < nlevels; ++lev) {
+                    auto& fabt = (*m_data_tendency[ori])[lev];
+                    Box bx     = fabt.box();
+                    int ncomp  = fabt.nComp();
+
+                    const auto& datt   = fabt.array();
+                    const auto& datnp1 = (*m_data_np1[ori])[lev].array();
+                    const auto& datnp2 = (*m_data_np2[ori])[lev].array();
+                    ParallelFor(bx, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+                    {
+                        datt(i,j,k,n) = (datnp2(i,j,k,n) - datnp1(i,j,k,n)) * idt;
+                    });
+                }
+            }
+        }
+    }
+
+    return m_data_tendency;
 }
 
 /**
@@ -145,14 +226,14 @@ ReadBndryPlanes::ReadBndryPlanes (const Geometry& geom, const Real& rdOcp_in)
     ParmParse pp("erf");
 
     // Get the radius inside the domain
-    pp.query("in_rad",m_in_rad);
+    pp.queryAdd("in_rad",m_in_rad);
 
     // Are we using real bcs?
-    pp.query("use_real_bcs", m_use_real_bcs);
+    pp.queryAdd("use_real_bcs", m_use_real_bcs);
 
     last_file_read = -1;
 
-    m_tinterp = -one;
+    m_tinterp = -1.0;
 
     // What folder will the time series of planes be read from
     pp.get("bndry_file", m_filename);
@@ -180,6 +261,30 @@ ReadBndryPlanes::ReadBndryPlanes (const Geometry& geom, const Real& rdOcp_in)
             if (m_var_names[i] == "qv")           is_q1_read = 1;
             if (m_var_names[i] == "qc")           is_q2_read = 1;
             if (m_var_names[i] == "ke")           is_KE_read = 1;
+            if (plane_slot(m_var_names[i]) < 0) {
+                Abort("erf.bndry_input_var_names: unknown variable \"" + m_var_names[i] +
+                      "\"; the names read are velocity, density, temperature, theta, scalar, qv, qc and ke");
+            }
+        }
+        // The passive scalars share one boundary condition, so an ingested scalar
+        // plane fills every one of them; the writer saves only the first.
+        // (if constexpr: with one scalar the body is compiled out, so clang's
+        // -Wunreachable-code does not flag it.)
+        if constexpr (NSCALARS > 1) {
+            if (is_scalar_read) {
+                Print() << "WARNING: erf.bndry_input_var_names reads \"scalar\": the plane of the first "
+                        << "passive scalar (rhoadv_0) fills all " << NSCALARS << " passive scalars at the "
+                        << "ingested faces, the extra ones (such as dust or smoke) included" << std::endl;
+            }
+        }
+        // Theta is recovered from a temperature plane through the pressure, rho R_d T, so it
+        // needs the density the writer had; a constant face density would bias theta by
+        // (rho/rho_bc)^(R_d/c_p) wherever the two differ
+        if (is_temperature_read && !is_density_read && !m_use_real_bcs) {
+            Abort("erf.bndry_input_var_names reads temperature but not density: theta cannot be "
+                  "recovered from temperature without the density planes.  Add density to "
+                  "erf.bndry_input_var_names (and to the writer's erf.bndry_output_var_names), "
+                  "or write and read theta instead of temperature");
         }
     }
 
@@ -193,6 +298,7 @@ ReadBndryPlanes::ReadBndryPlanes (const Geometry& geom, const Real& rdOcp_in)
     m_data_np1.resize(size);
     m_data_np2.resize(size);
     m_data_interp.resize(size);
+    m_data_tendency.resize(size);
 }
 
 /**
@@ -269,16 +375,20 @@ void ReadBndryPlanes::read_time_file ()
  * @param dt Current timestep
  * @param m_bc_extdir_vals Container storing the external dirichlet boundary conditions we are reading from the input files
  */
-void ReadBndryPlanes::read_input_files (Real time,
-                                        Real dt,
+void ReadBndryPlanes::read_input_files (double time,
+                                        double dt,
                                         Array<Array<Real, AMREX_SPACEDIM*2>,AMREX_SPACEDIM+NBCVAR_max> m_bc_extdir_vals)
 {
     BL_PROFILE("ERF::ReadBndryPlanes::read_input_files");
 
     // Assert that both the current time and the next time are within the bounds
-    // of the data that we can read
-    AMREX_ALWAYS_ASSERT((m_in_times[0] <= time) && (time <= m_in_times.back()));
-    AMREX_ALWAYS_ASSERT((m_in_times[0] <= time+dt) && (time+dt <= m_in_times.back()));
+    // of the data that we can read.  A run that stops at the last plane time can end a few
+    // ULP past it, since its time and the plane times are summed from steps separately;
+    // tolerate that drift as interp_in_time does, which then clamps into the data.
+    const int n_intervals = std::max(static_cast<int>(m_in_times.size()) - 1, 1);
+    const double eps = 1.0e-8 * (m_in_times.back() - m_in_times[0]) / n_intervals;
+    AMREX_ALWAYS_ASSERT((m_in_times[0] - eps <= time) && (time <= m_in_times.back() + eps));
+    AMREX_ALWAYS_ASSERT((m_in_times[0] - eps <= time+dt) && (time+dt <= m_in_times.back() + eps));
 
     int ncomp = 1;
 
@@ -286,13 +396,13 @@ void ReadBndryPlanes::read_input_files (Real time,
     BoxArray ba(domain);
     DistributionMapping dm{ba};
     BndryRegister bndryn(ba, dm, m_in_rad, m_out_rad, m_extent_rad, ncomp);
-    bndryn.setVal(1.0e13);
+    bndryn.setVal(bogus_large_value);
 
     // The first time we enter this routine we read the first three files
     if (last_file_read == -1)
     {
         int idx_init = 0;
-        read_file(idx_init,m_data_n,m_bc_extdir_vals);
+        read_file(idx_init,m_data_n     ,m_bc_extdir_vals);
         read_file(idx_init,m_data_interp,m_bc_extdir_vals); // We want to start with this filled
         m_tn = m_in_times[idx_init];
 
@@ -331,8 +441,8 @@ void ReadBndryPlanes::read_input_files (Real time,
         last_file_read = new_read;
     }
 
-    AMREX_ASSERT(time    >= m_tn && time    <= m_tnp2);
-    AMREX_ASSERT(time+dt >= m_tn && time+dt <= m_tnp2);
+    AMREX_ASSERT(time    >= m_tn - eps && time    <= m_tnp2 + eps);
+    AMREX_ASSERT(time+dt >= m_tn - eps && time+dt <= m_tnp2 + eps);
 }
 
 /**
@@ -347,6 +457,10 @@ void ReadBndryPlanes::read_file (const int idx,
                                  Vector<std::unique_ptr<PlaneVector>>& data_to_fill,
                                  Array<Array<Real, AMREX_SPACEDIM*2>,AMREX_SPACEDIM+NBCVAR_max> m_bc_extdir_vals)
 {
+    if (idx >= m_in_timesteps.size()) {
+        Print() << "Asking for index " << idx << " but m_in_timesteps only has size " << m_in_timesteps.size() << std::endl;
+        Abort();
+    }
     const int t_step = m_in_timesteps[idx];
     const std::string chkname1 = m_filename + Concatenate("/bndry_output", t_step);
 
@@ -389,16 +503,47 @@ void ReadBndryPlanes::read_file (const int idx,
         }
     }
 
-    // Read density for primitive to conserved conversions
-    std::string filenamer = MultiFabFileFullPrefix(lev, chkname1, level_prefix, "density");
+    // Read density for primitive to conserved conversions.  Only when density is read: the
+    // writer writes only the variables it lists, so the planes may hold no density, and then
+    // the conversions below use the erf.<face>.density BC value instead.
     BndryRegister bndry_r(ba, dm, m_in_rad, m_out_rad, m_extent_rad, 1);
-    bndry_r.setVal(1.0e13);
-    for (OrientationIter oit; oit != nullptr; ++oit) {
-          auto ori = oit();
-          if (ori.coordDir() < 2) {
-              std::string facenamer = Concatenate(filenamer + '_', ori, 1);
-              bndry_r[ori].read(facenamer);
-          }
+    bndry_r.setVal(bogus_large_value);
+    if (n_for_density >= 0) {
+        std::string filenamer = MultiFabFileFullPrefix(lev, chkname1, level_prefix, "density");
+        for (OrientationIter oit; oit != nullptr; ++oit) {
+              auto ori = oit();
+              if (ori.coordDir() < 2) {
+                  std::string facenamer = Concatenate(filenamer + '_', ori, 1);
+                  bndry_r[ori].read(facenamer);
+              }
+        }
+    }
+
+    // A moist writer computes the temperature plane with qv (erf_dermoisttemp), so the conversion
+    // back to theta below needs the same qv: read its plane too when both are read.  Otherwise qv
+    // is zero there, as for a dry writer.
+    BndryRegister bndry_qv(ba, dm, m_in_rad, m_out_rad, m_extent_rad, 1);
+    bndry_qv.setVal(zero);
+    if (is_temperature_read && is_q1_read && !m_use_real_bcs) {
+        std::string filenameqv = MultiFabFileFullPrefix(lev, chkname1, level_prefix, "qv");
+        for (OrientationIter oit; oit != nullptr; ++oit) {
+              auto ori = oit();
+              if (ori.coordDir() < 2) {
+                  std::string facenameqv = Concatenate(filenameqv + '_', ori, 1);
+                  bndry_qv[ori].read(facenameqv);
+              }
+        }
+    }
+
+    // A temperature plane written with qv cannot be converted back to theta without it
+    if (is_temperature_read && !is_q1_read && !m_use_real_bcs) {
+        const std::string qv_header = Concatenate(MultiFabFileFullPrefix(lev, chkname1, level_prefix, "qv") + '_',
+                                                  Orientation(0, Orientation::low), 1) + "_H";
+        if (FileExists(qv_header)) {
+            Abort("erf.bndry_input_var_names reads temperature but not qv, and " + m_filename +
+                  " holds qv planes: the writer was moist, so its temperature includes qv.  Add qv to"
+                  " erf.bndry_input_var_names, or write and read theta instead of temperature");
+        }
     }
 
     // Expose for GPU
@@ -417,20 +562,14 @@ void ReadBndryPlanes::read_file (const int idx,
             ncomp = 1;
         }
 
-        int n_offset;
-        if (var_name == "density")     n_offset = BCVars::Rho_bc_comp;
-        if (var_name == "theta")       n_offset = BCVars::RhoTheta_bc_comp;
-        if (var_name == "temperature") n_offset = BCVars::RhoTheta_bc_comp;
-        if (var_name == "ke")          n_offset = BCVars::RhoKE_bc_comp;
-        if (var_name == "scalar")      n_offset = BCVars::RhoScalar_bc_comp;
-        if (var_name == "qv")          n_offset = BCVars::RhoQ1_bc_comp;
-        if (var_name == "qc")          n_offset = BCVars::RhoQ2_bc_comp;
-        if (var_name == "velocity")    n_offset = BCVars::xvel_bc;
+        // The slot the plane is stored in; every name was checked against
+        // plane_slot in the constructor, so it is never -1 here.
+        const int n_offset = plane_slot(var_name);
 
         // Print() << "Reading " << chkname1 << " for variable " << var_name << " with n_offset == " << n_offset << std::endl;
 
         BndryRegister bndry(ba, dm, m_in_rad, m_out_rad, m_extent_rad, ncomp);
-        bndry.setVal(1.0e13);
+        bndry.setVal(bogus_large_value);
 
         // *********************************************************
         // Read in the BndryReg for all non-z faces
@@ -461,12 +600,28 @@ void ReadBndryPlanes::read_file (const int idx,
                 const auto& vbx = mfi.validbox();
                 const auto& bndry_read_arr   = bndry[ori].array(mfi);
                 const auto& bndry_read_r_arr = bndry_r[ori].array(mfi);
+                const auto& bndry_read_qv_arr = bndry_qv[ori].array(mfi);
                 const auto& bndry_mf_arr     = bndryMF.array(mfi);
 
                 const auto& bx = bbx & vbx;
                 if (bx.isEmpty()) {
                     continue;
                 }
+
+                // Split the 2-cell-thick working box into ghost and interior
+                // slots so the (i+v_offset) neighbor access stays in-bounds.
+                // Both slots are filled with the same face-averaged Dirichlet
+                // value; the interior slot just needs the opposite neighbor.
+                Box bx_ghost = bx;
+                Box bx_int   = bx;
+                if (ori.isLow()) {
+                    bx_ghost.setBig  (normal, domain.smallEnd(normal) - 1);
+                    bx_int  .setSmall(normal, domain.smallEnd(normal));
+                } else {
+                    bx_ghost.setSmall(normal, domain.bigEnd(normal) + 1);
+                    bx_int  .setBig  (normal, domain.bigEnd(normal));
+                }
+                const IntVect v_offset_int = -v_offset;
 
                 // We average the two cell-centered data points in the normal direction
                 //    to define a Dirichlet value on the face itself.
@@ -477,20 +632,22 @@ void ReadBndryPlanes::read_file (const int idx,
                 if (n_for_density >= 0) {
                   if (var_name == "temperature") {
                     ParallelFor(
-                        bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        bx_ghost, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                              Real R1 =  bndry_read_r_arr(i, j, k, 0);
                              Real R2 =  bndry_read_r_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2],0);
                              Real T1 =  bndry_read_arr(i, j, k, 0);
                              Real T2 =  bndry_read_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2],0);
-                             Real Th1 = getThgivenRandT(R1,T1,rdOcp);
-                             Real Th2 = getThgivenRandT(R2,T2,rdOcp);
+                             Real Q1  = bndry_read_qv_arr(i, j, k, 0);
+                             Real Q2  = bndry_read_qv_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2],0);
+                             Real Th1 = getThgivenRandT(R1,T1,rdOcp,Q1);
+                             Real Th2 = getThgivenRandT(R2,T2,rdOcp,Q2);
                              bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
                                                                      myhalf * (R1*Th1 + R2*Th2);
                         });
                   } else if (var_name == "theta" || var_name == "ke" || var_name == "scalar" ||
                              var_name == "qv"    || var_name == "qc") {
                     ParallelFor(
-                        bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        bx_ghost, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                              Real R1 =  bndry_read_r_arr(i, j, k, 0);
                              Real R2 =  bndry_read_r_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2],0);
                              bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
@@ -499,29 +656,31 @@ void ReadBndryPlanes::read_file (const int idx,
                         });
                    } else if (var_name == "density") {
                     ParallelFor(
-                        bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        bx_ghost, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                                 bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
                                     myhalf * ( bndry_read_arr(i, j, k, 0) +
                                             bndry_read_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2], 0));
                         });
                    }
-                } else if (!ingested_density()) {
+                } else {
                   if (var_name == "temperature") {
                     ParallelFor(
-                        bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        bx_ghost, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                              Real R1  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
                              Real R2  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
                              Real T1  = bndry_read_arr(i, j, k, 0);
                              Real T2  = bndry_read_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2], 0);
-                             Real Th1 = getThgivenRandT(R1,T1,rdOcp);
-                             Real Th2 = getThgivenRandT(R2,T2,rdOcp);
+                             Real Q1  = bndry_read_qv_arr(i, j, k, 0);
+                             Real Q2  = bndry_read_qv_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2],0);
+                             Real Th1 = getThgivenRandT(R1,T1,rdOcp,Q1);
+                             Real Th2 = getThgivenRandT(R2,T2,rdOcp,Q2);
                              bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
                                                                      myhalf * (R1*Th1 + R2*Th2);
                         });
                   } else if (var_name == "theta" || var_name == "ke" || var_name == "scalar" ||
                              var_name == "qv"    || var_name == "qc") {
                       ParallelFor(
-                        bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        bx_ghost, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                              Real R1  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
                              Real R2  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
                              bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
@@ -534,10 +693,83 @@ void ReadBndryPlanes::read_file (const int idx,
                 // This is velocity
                 if (var_name == "velocity") {
                     ParallelFor(
-                        bx, ncomp, [=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
+                        bx_ghost, ncomp, [=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
                                 bndry_mf_arr(i, j, k, n) = (real_bcs) ? bndry_read_arr(i, j, k, n) :
                                   myhalf * (bndry_read_arr(i, j, k, n) +
                                          bndry_read_arr(i+v_offset[0],j+v_offset[1],k+v_offset[2], n));
+                        });
+                }
+
+                // --- interior-slot fill (same face-averaged Dirichlet value;
+                //     neighbor offset is flipped because the "other cell"
+                //     is now on the opposite side of the boundary face) ---
+                if (n_for_density >= 0) {
+                    if (var_name == "temperature") {
+                        ParallelFor(
+                            bx_int, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                                 Real R1 =  bndry_read_r_arr(i, j, k, 0);
+                                 Real R2 =  bndry_read_r_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2],0);
+                                 Real T1 =  bndry_read_arr(i, j, k, 0);
+                                 Real T2 =  bndry_read_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2],0);
+                                 Real Q1  = bndry_read_qv_arr(i, j, k, 0);
+                                 Real Q2  = bndry_read_qv_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2],0);
+                                 Real Th1 = getThgivenRandT(R1,T1,rdOcp,Q1);
+                                 Real Th2 = getThgivenRandT(R2,T2,rdOcp,Q2);
+                                 bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
+                                                                         myhalf * (R1*Th1 + R2*Th2);
+                            });
+                    } else if (var_name == "theta" || var_name == "ke" || var_name == "scalar" ||
+                               var_name == "qv"    || var_name == "qc") {
+                        ParallelFor(
+                            bx_int, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                                 Real R1 =  bndry_read_r_arr(i, j, k, 0);
+                                 Real R2 =  bndry_read_r_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2],0);
+                                 bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
+                                     myhalf * ( R1 * bndry_read_arr(i, j, k, 0) +
+                                             R2 * bndry_read_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2], 0));
+                            });
+                    } else if (var_name == "density") {
+                        ParallelFor(
+                            bx_int, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                                    bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
+                                        myhalf * ( bndry_read_arr(i, j, k, 0) +
+                                                bndry_read_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2], 0));
+                            });
+                    }
+                } else {
+                    if (var_name == "temperature") {
+                        ParallelFor(
+                            bx_int, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                                 Real R1  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
+                                 Real R2  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
+                                 Real T1  = bndry_read_arr(i, j, k, 0);
+                                 Real T2  = bndry_read_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2], 0);
+                                 Real Q1  = bndry_read_qv_arr(i, j, k, 0);
+                                 Real Q2  = bndry_read_qv_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2],0);
+                                 Real Th1 = getThgivenRandT(R1,T1,rdOcp,Q1);
+                                 Real Th2 = getThgivenRandT(R2,T2,rdOcp,Q2);
+                                 bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
+                                                                         myhalf * (R1*Th1 + R2*Th2);
+                            });
+                    } else if (var_name == "theta" || var_name == "ke" || var_name == "scalar" ||
+                               var_name == "qv"    || var_name == "qc") {
+                          ParallelFor(
+                            bx_int, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                                 Real R1  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
+                                 Real R2  = l_bc_extdir_vals_d[BCVars::Rho_bc_comp][ori];
+                                 bndry_mf_arr(i, j, k, 0) = (real_bcs) ? bndry_read_arr(i, j, k, 0) :
+                                    myhalf * (R1 * bndry_read_arr(i, j, k, 0) +
+                                           R2 * bndry_read_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2], 0));
+                            });
+                    }
+                }
+
+                if (var_name == "velocity") {
+                    ParallelFor(
+                        bx_int, ncomp, [=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
+                                bndry_mf_arr(i, j, k, n) = (real_bcs) ? bndry_read_arr(i, j, k, n) :
+                                  myhalf * (bndry_read_arr(i, j, k, n) +
+                                         bndry_read_arr(i+v_offset_int[0],j+v_offset_int[1],k+v_offset_int[2], n));
                         });
                 }
 

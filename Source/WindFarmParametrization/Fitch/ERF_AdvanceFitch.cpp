@@ -1,6 +1,8 @@
 #include <ERF_Fitch.H>
 #include <ERF_IndexDefines.H>
-#include <ERF_Constants.H>
+#include <ERF_LengthScaleCellSize.H>
+#include <cmath>
+#include <ERF_NumericalConstants.H>
 #include <ERF_Interpolation_1D.H>
 
 using namespace amrex;
@@ -46,7 +48,7 @@ Real compute_Aijk (const Real z_k,
 
 void
 Fitch::advance (const Geometry& geom,
-                const Real& dt_advance,
+                const double& dt_advance,
                 MultiFab& cons_in,
                 MultiFab& mf_vars_fitch,
                 MultiFab& U_old,
@@ -54,18 +56,21 @@ Fitch::advance (const Geometry& geom,
                 MultiFab& W_old,
                 const MultiFab& mf_Nturb,
                 const MultiFab& mf_SMark,
-                const Real& time)
+                const MultiFab* z_phys_nd,
+                const MultiFab* z_phys_cc,
+                const double& time)
 {
     AMREX_ALWAYS_ASSERT(W_old.nComp() > 0);
     AMREX_ALWAYS_ASSERT(mf_SMark.nComp() > 0);
     AMREX_ALWAYS_ASSERT(time > -one);
-    source_terms_cellcentered(geom, cons_in, mf_vars_fitch, U_old, V_old, W_old, mf_Nturb);
+    amrex::ignore_unused(z_phys_cc);
+    source_terms_cellcentered(geom, cons_in, mf_vars_fitch, U_old, V_old, W_old, mf_Nturb, z_phys_nd);
     update(dt_advance, cons_in, U_old, V_old, mf_vars_fitch);
     compute_power_output(cons_in, U_old, V_old, mf_SMark, mf_Nturb, time);
 }
 
 void
-Fitch::update (const Real& dt_advance,
+Fitch::update (const double& dt_advance,
                MultiFab& cons_in,
                MultiFab& U_old, MultiFab& V_old,
                const MultiFab& mf_vars_fitch)
@@ -104,13 +109,13 @@ Fitch::compute_power_output (const MultiFab& cons_in,
                              const MultiFab& V_old,
                              const MultiFab& mf_SMark,
                              const MultiFab& mf_Nturb,
-                             const Real& time)
+                             const double& time)
 {
      get_turb_loc(xloc, yloc);
      get_turb_spec(rotor_rad, hub_height, thrust_coeff_standing,
                   wind_speed, thrust_coeff, power);
 
-     const int n_spec_table = wind_speed.size();
+     const int n_spec_table = static_cast<int>(wind_speed.size());
 
      Gpu::DeviceVector<Real> d_wind_speed(wind_speed.size());
      Gpu::DeviceVector<Real> d_power(wind_speed.size());
@@ -129,7 +134,12 @@ Fitch::compute_power_output (const MultiFab& cons_in,
         auto Nturb_array    = mf_Nturb.array(mfi);
         auto u_vel          = U_old.array(mfi);
         auto v_vel          = V_old.array(mfi);
-        Box tbx = mfi.nodaltilebox(0);
+        // NOTE: this reduction is driven by the cell-centered SMark/Nturb, so it
+        //       must run over the cell-centered tilebox. Using nodaltilebox(0)
+        //       here would include the plane at bigEnd(0)+1, which is a ghost
+        //       cell of this box and a valid cell of its x-neighbor, and so
+        //       would count that plane twice in the power sum below.
+        Box tbx = mfi.tilebox();
 
         ParallelFor(tbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
 
@@ -166,18 +176,22 @@ Fitch::source_terms_cellcentered (const Geometry& geom,
                                   const MultiFab& U_old,
                                   const MultiFab& V_old,
                                   const MultiFab& W_old,
-                                  const MultiFab& mf_Nturb)
+                                  const MultiFab& mf_Nturb,
+                                  const MultiFab* z_phys_nd)
 {
 
   get_turb_spec(rotor_rad, hub_height, thrust_coeff_standing,
                   wind_speed, thrust_coeff, power);
 
-  auto dx = geom.CellSizeArray();
+  // dx in place of a dy over one cell, and the reverse (only dz is used as a spacing)
+  auto dx = LengthScaleCellSize(geom);
 
   // Domain valid box
   const amrex::Box& domain = geom.Domain();
   int domlo_z = domain.smallEnd(2);
   int domhi_z = domain.bigEnd(2) + 1;
+  // Cells for the heights: kc+1 stays a node of the domain
+  int domhi_cc = domain.bigEnd(2);
 
 
   //Real sum = zero;
@@ -202,16 +216,21 @@ Fitch::source_terms_cellcentered (const Geometry& geom,
         auto u_vel       = U_old.array(mfi);
         auto v_vel       = V_old.array(mfi);
         auto w_vel       = W_old.array(mfi);
+        // Physical node heights (#5182); without them, uniform dz above the domain bottom
+        const Array4<const Real> zp = (z_phys_nd) ? z_phys_nd->const_array(mfi) : Array4<const Real>{};
 
         const Real* wind_speed_d     = d_wind_speed.dataPtr();
         const Real* thrust_coeff_d   = d_thrust_coeff.dataPtr();
-        const int n_spec_table = d_wind_speed.size();
+        const int n_spec_table = static_cast<int>(d_wind_speed.size());
 
         ParallelFor(gbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             int kk = amrex::min(amrex::max(k, domlo_z), domhi_z);
+            int kc = amrex::min(amrex::max(k, domlo_z), domhi_cc);
 
-            Real z_k   = kk*dx[2];
-            Real z_kp1 = (kk+1)*dx[2];
+            // Heights of the bottom and top faces of the cell above the ground, which is
+            // where the hub height is measured from (as in the SMark fill)
+            Real z_k   = windfarm_face_height_above_ground(zp, i, j, kc  , domlo_z, dx[2]);
+            Real z_kp1 = windfarm_face_height_above_ground(zp, i, j, kc+1, domlo_z, dx[2]);
 
             Real A_ijk = compute_Aijk(z_k, z_kp1, d_hub_height, d_rotor_rad);
 
@@ -226,9 +245,10 @@ Fitch::source_terms_cellcentered (const Geometry& geom,
 
             fitch_array(i,j,k,0) = Vabs;
             fitch_array(i,j,k,1) =  -myhalf*Nturb_array(i,j,k)/(dx[0]*dx[1])*C_T*Vabs*Vabs*A_ijk/(z_kp1 - z_k);
-            fitch_array(i,j,k,2) = u_vel(i,j,k)/Vabs*fitch_array(i,j,k,1);
-            fitch_array(i,j,k,3) = v_vel(i,j,k)/Vabs*fitch_array(i,j,k,1);
-            fitch_array(i,j,k,4) = myhalf*Nturb_array(i,j,k)/(dx[0]*dx[1])*C_TKE*std::pow(Vabs,3)*A_ijk/(z_kp1 - z_k);
+            // With no wind the thrust is zero; avoid 0/0 in the direction cosines
+            fitch_array(i,j,k,2) = (Vabs > zero) ? u_vel(i,j,k)/Vabs*fitch_array(i,j,k,1) : zero;
+            fitch_array(i,j,k,3) = (Vabs > zero) ? v_vel(i,j,k)/Vabs*fitch_array(i,j,k,1) : zero;
+            fitch_array(i,j,k,4) = myhalf*Nturb_array(i,j,k)/(dx[0]*dx[1])*C_TKE*amrex::Math::powi<3>(Vabs)*A_ijk/(z_kp1 - z_k);
 
                  //amrex::Gpu::Atomic::Add(sum_area, A_ijk);
         });

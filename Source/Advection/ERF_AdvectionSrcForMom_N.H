@@ -5,14 +5,23 @@
  * Function for computing the advective tendency for the x-component of momentum
  * without metric terms (constant OR stretched dz) and for higher-order stencils
  *
- * @param[in] i,j,k indices of x-face at which to create tendency
+ * @tparam InterpType_H horizontal interpolation type
+ * @tparam InterpType_V vertical interpolation type
+ * @param[in] i i-index of x-face at which to create tendency
+ * @param[in] j j-index of x-face at which to create tendency
+ * @param[in] k k-index of x-face at which to create tendency
  * @param[in] rho_u x-component of momentum
  * @param[in] rho_v y-component of momentum
  * @param[in] rho_w z-component of momentum
- * @param[in] u     x-component of velocity
- * @param[in] cellSizeInv inverse of the mesh spacing
- * @param[in] mf_u map factor on x-faces
- * @param[in] mf_v map factor on y-faces
+ * @param[in] interp_u_h horizontal interpolator for x-component velocity
+ * @param[in] interp_u_v vertical interpolator for x-component velocity
+ * @param[in] mf_ux_inv inverse x map factor on x-faces
+ * @param[in] mf_uy_inv inverse y map factor on x-faces
+ * @param[in] mf_vx_inv inverse x map factor on y-faces
+ * @param[in] dxInv inverse grid spacing in x
+ * @param[in] dyInv inverse grid spacing in y
+ * @param[in] dzInv inverse grid spacing in z
+ * @return advective tendency for x-momentum
  */
 template<typename InterpType_H, typename InterpType_V>
 AMREX_GPU_DEVICE
@@ -78,14 +87,23 @@ AdvectionSrcForXMom_N (int i, int j, int k,
  * Function for computing the advective tendency for the y-component of momentum
  * without metric terms and for higher-order stencils
  *
- * @param[in] i,j,k indices of y-face at which to create tendency
+ * @tparam InterpType_H horizontal interpolation type
+ * @tparam InterpType_V vertical interpolation type
+ * @param[in] i i-index of y-face at which to create tendency
+ * @param[in] j j-index of y-face at which to create tendency
+ * @param[in] k k-index of y-face at which to create tendency
  * @param[in] rho_u x-component of momentum
  * @param[in] rho_v y-component of momentum
  * @param[in] rho_w z-component of momentum
- * @param[in] v     y-component of velocity
- * @param[in] cellSizeInv inverse of the mesh spacing
- * @param[in] mf_u map factor on x-faces
- * @param[in] mf_v map factor on y-faces
+ * @param[in] interp_v_h horizontal interpolator for y-component velocity
+ * @param[in] interp_v_v vertical interpolator for y-component velocity
+ * @param[in] mf_uy_inv inverse y map factor on x-faces
+ * @param[in] mf_vx_inv inverse x map factor on y-faces
+ * @param[in] mf_vy_inv inverse y map factor on y-faces
+ * @param[in] dxInv inverse grid spacing in x
+ * @param[in] dyInv inverse grid spacing in y
+ * @param[in] dzInv inverse grid spacing in z
+ * @return advective tendency for y-momentum
  */
 template<typename InterpType_H, typename InterpType_V>
 AMREX_GPU_DEVICE
@@ -151,16 +169,30 @@ AdvectionSrcForYMom_N (int i, int j, int k,
  * Function for computing the advective tendency for the z-component of momentum
  * without metric terms and for higher-order stencils
  *
- * @param[in] i,j,k indices of z-face at which to create tendency
+ * @tparam InterpType_H horizontal interpolation type
+ * @tparam InterpType_V vertical interpolation type
+ * @tparam WallInterpType wall-aware vertical interpolation type
+ * @param[in] i i-index of z-face at which to create tendency
+ * @param[in] j j-index of z-face at which to create tendency
+ * @param[in] k k-index of z-face at which to create tendency
  * @param[in] rho_u x-component of momentum
  * @param[in] rho_v y-component of momentum
  * @param[in] rho_w z-component of momentum
  * @param[in] w     z-component of velocity
- * @param[in] cellSizeInv inverse of the mesh spacing
- * @param[in] mf_m map factor on cell centers
- * @param[in] mf_u map factor on x-faces
- * @param[in] mf_v map factor on y-faces
- * @param[in] domhi_z maximum k value in the domain
+ * @param[in] interp_w_h horizontal interpolator for z-component velocity
+ * @param[in] interp_w_v vertical interpolator for z-component velocity
+ * @param[in] interp_w_wall wall-aware vertical interpolator for z-component velocity
+ * @param[in] mf_mx x map factor on cell centers
+ * @param[in] mf_my y map factor on cell centers
+ * @param[in] mf_uy_inv inverse y map factor on x-faces
+ * @param[in] mf_vx_inv inverse x map factor on y-faces
+ * @param[in] vert_adv_type vertical advection stencil
+ * @param[in] lo_z_face minimum z-face k-index at this level
+ * @param[in] hi_z_face maximum z-face k-index at this level
+ * @param[in] dxInv inverse grid spacing in x
+ * @param[in] dyInv inverse grid spacing in y
+ * @param[in] dzInv inverse grid spacing in z
+ * @return advective tendency for z-momentum
  */
 template<typename InterpType_H, typename InterpType_V, typename WallInterpType>
 AMREX_GPU_DEVICE
@@ -220,7 +252,8 @@ AdvectionSrcForZMom_N (int i, int j, int k,
         zflux_hi =  rho_w(i,j,k) * w(i,j,k);
     } else {
         rho_w_avg_hi = myhalf * (rho_w(i,j,k) + rho_w(i,j,k+1));
-        if (k == hi_z_face-1) {
+        // The center next to the top or bottom face is second order, seen from either side
+        if (k == hi_z_face-1 || k == lo_z_face) {
             interp_w_wall.InterpolateInZ(i,j,k+1,0,interp_hi,rho_w_avg_hi,AdvType::Centered_2nd);
         } else if (k == hi_z_face-2 || k == lo_z_face+1) {
             if (vert_adv_type != AdvType::Centered_2nd && vert_adv_type != AdvType::Upwind_3rd) {
@@ -243,7 +276,7 @@ AdvectionSrcForZMom_N (int i, int j, int k,
         zflux_lo = rho_w(i,j,k) * w(i,j,k);
     } else {
         rho_w_avg_lo = myhalf * (rho_w(i,j,k) + rho_w(i,j,k-1));
-        if (k == lo_z_face+1) {
+        if (k == lo_z_face+1 || k == hi_z_face) {
             interp_w_wall.InterpolateInZ(i,j,k,0,interp_lo,rho_w_avg_lo,AdvType::Centered_2nd);
         } else if (k == lo_z_face+2 || k == hi_z_face-1) {
             if (vert_adv_type != AdvType::Centered_2nd && vert_adv_type != AdvType::Upwind_3rd) {
@@ -268,6 +301,35 @@ AdvectionSrcForZMom_N (int i, int j, int k,
 
 /**
  * Wrapper function for computing the advective tendency w/ spatial order > two
+ *
+ * @tparam InterpType_H horizontal interpolation type
+ * @tparam InterpType_V vertical interpolation type
+ * @tparam WallInterpType wall-aware vertical interpolation type
+ * @param[in] bxx box over which x-momentum is updated
+ * @param[in] bxy box over which y-momentum is updated
+ * @param[in] bxz box over which z-momentum is updated
+ * @param[out] rho_u_rhs tendency for the x-momentum equation
+ * @param[out] rho_v_rhs tendency for the y-momentum equation
+ * @param[out] rho_w_rhs tendency for the z-momentum equation
+ * @param[in] rho_u x-component of momentum
+ * @param[in] rho_v y-component of momentum
+ * @param[in] rho_w z-component of momentum
+ * @param[in] u x-component of velocity
+ * @param[in] v y-component of velocity
+ * @param[in] w z-component of velocity
+ * @param[in] cellSizeInv inverse grid spacing
+ * @param[in] stretched_dz_d device vector of vertical cell spacing
+ * @param[in] mf_mx x map factor on cell centers
+ * @param[in] mf_ux_inv inverse x map factor on x-faces
+ * @param[in] mf_vx_inv inverse x map factor on y-faces
+ * @param[in] mf_my y map factor on cell centers
+ * @param[in] mf_uy_inv inverse y map factor on x-faces
+ * @param[in] mf_vy_inv inverse y map factor on y-faces
+ * @param[in] upw_frac_h horizontal upwind blending fraction
+ * @param[in] upw_frac_v vertical upwind blending fraction
+ * @param[in] vert_adv_type vertical advection stencil
+ * @param[in] lo_z_face minimum z-face k-index at this level
+ * @param[in] hi_z_face maximum z-face k-index at this level
  */
 template<typename InterpType_H, typename InterpType_V, typename WallInterpType>
 void
@@ -325,10 +387,15 @@ AdvectionSrcForMomWrapper_N (const amrex::Box& bxx, const amrex::Box& bxy, const
                                                     dxInv, dyInv, dzInv);
     });
 
+    const int n_dz = static_cast<int>(stretched_dz_d.size());
     amrex::ParallelFor(bxz,
     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
     {
-        auto dzInv = (k == 0) ? one / dz_ptr[k] : two/(dz_ptr[k] + dz_ptr[k-1]);
+        // dz_ptr holds cell widths (0 .. n_dz-1); when z is periodic (lo_z_face < 0),
+        // faces k == 0 and k == n_dz wrap across cells 0 and n_dz-1
+        auto dzInv = (k <= 0)    ? ((lo_z_face < 0) ? two / (dz_ptr[0] + dz_ptr[n_dz-1]) : one / dz_ptr[0]) :
+                     (k >= n_dz) ? ((lo_z_face < 0) ? two / (dz_ptr[0] + dz_ptr[n_dz-1]) : one / dz_ptr[n_dz-1]) :
+                                   two / (dz_ptr[k] + dz_ptr[k-1]);
         rho_w_rhs(i, j, k) = -AdvectionSrcForZMom_N(i, j, k, rho_u, rho_v, rho_w, w,
                                                     interp_w_h, interp_w_v, interp_w_wall,
                                                     mf_mx, mf_my, mf_uy_inv, mf_vx_inv,
@@ -339,6 +406,33 @@ AdvectionSrcForMomWrapper_N (const amrex::Box& bxx, const amrex::Box& bxy, const
 
 /**
  * Wrapper function for computing the advective tendency w/ spatial order > two
+ *
+ * @tparam InterpType_H horizontal interpolation type
+ * @param[in] bxx box over which x-momentum is updated
+ * @param[in] bxy box over which y-momentum is updated
+ * @param[in] bxz box over which z-momentum is updated
+ * @param[out] rho_u_rhs tendency for the x-momentum equation
+ * @param[out] rho_v_rhs tendency for the y-momentum equation
+ * @param[out] rho_w_rhs tendency for the z-momentum equation
+ * @param[in] rho_u x-component of momentum
+ * @param[in] rho_v y-component of momentum
+ * @param[in] rho_w z-component of momentum
+ * @param[in] u x-component of velocity
+ * @param[in] v y-component of velocity
+ * @param[in] w z-component of velocity
+ * @param[in] cellSizeInv inverse grid spacing
+ * @param[in] stretched_dz_d device vector of vertical cell spacing
+ * @param[in] mf_mx x map factor on cell centers
+ * @param[in] mf_ux_inv inverse x map factor on x-faces
+ * @param[in] mf_vx_inv inverse x map factor on y-faces
+ * @param[in] mf_my y map factor on cell centers
+ * @param[in] mf_uy_inv inverse y map factor on x-faces
+ * @param[in] mf_vy_inv inverse y map factor on y-faces
+ * @param[in] upw_frac_h horizontal upwind blending fraction
+ * @param[in] upw_frac_v vertical upwind blending fraction
+ * @param[in] vert_adv_type vertical advection stencil
+ * @param[in] lo_z_face minimum z-face k-index at this level
+ * @param[in] hi_z_face maximum z-face k-index at this level
  */
 template<typename InterpType_H>
 void

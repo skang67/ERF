@@ -1,4 +1,9 @@
 
+    // On a mesh other than ConstantDz, heights come from z_cc and the vertical levels,
+    //    not from geomdata's prob_lo[2], prob_hi[2] and CellSize(2)
+    const Real phys_z_lo  = phys_zlo(geomdata, lev);
+    const Real phys_z_hi  = phys_zhi(geomdata, lev);
+
     ParmParse pp("prob");
 
     Real rho_0 = one; pp.query("rho_0", rho_0);
@@ -8,7 +13,7 @@
     Real KE_0  = amrex::Real(0.1); pp.query("KE_0", KE_0);
 
     Real KE_decay_height = -1; pp.query("KE_decay_height", KE_decay_height);
-    Real KE_decay_order = 1; pp.query("KE_decay_order", KE_decay_order);
+    Real KE_decay_order  =  1; pp.query("KE_decay_order", KE_decay_order);
 
     Real U_0 = zero; pp.query("U_0", U_0);
     Real V_0 = zero; pp.query("V_0", V_0);
@@ -28,10 +33,13 @@
     Real pert_periods_V = amrex::Real(5.0); pp.query("pert_periods_V", pert_periods_V);
     Real pert_ref_height = amrex::Real(100.0); pp.query("pert_ref_height", pert_ref_height);
 
-    const Real* prob_lo = geomdata.ProbLo();
-    const Real* prob_hi = geomdata.ProbHi();
+    // Captured by value in the kernel below, so copy them out of geomdata rather than
+    // keeping pointers into host storage
+    const GpuArray<Real,AMREX_SPACEDIM> prob_lo{AMREX_D_DECL(geomdata.ProbLo(0), geomdata.ProbLo(1), geomdata.ProbLo(2))};
+    const GpuArray<Real,AMREX_SPACEDIM> prob_hi{AMREX_D_DECL(geomdata.ProbHi(0), geomdata.ProbHi(1), geomdata.ProbHi(2))};
 
-    if (KE_decay_height > 0) {
+    if (KE_decay_height > 0 &&
+        state_pert.nComp() > RhoKE_comp) {
         amrex::Print() << "Initial KE profile (order " << KE_decay_order
                        << ") will extend up to " << KE_decay_height
                        << std::endl;
@@ -58,24 +66,25 @@
         }
     }
 
-    ParallelForRNG(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k, const amrex::RandomEngine& engine) noexcept
+    ParallelForRNG(bx, [=,one_d=one] AMREX_GPU_DEVICE(int i, int j, int k, const amrex::RandomEngine& engine) noexcept
     {
         const Real* dx = geomdata.CellSize();
         const Real x = prob_lo[0] + (i + myhalf) * dx[0];
         const Real y = prob_lo[1] + (j + myhalf) * dx[1];
         const Real z = z_cc(i,j,k);
+        const Real z_agl = z - erf_prob_heights::z_ground_cc(i,j,z_sfc_nd); // height above the ground
 
         // Define a point (xc,yc,zc) at the center of the domain
         const Real xc = myhalf * (prob_lo[0] + prob_hi[0]);
         const Real yc = myhalf * (prob_lo[1] + prob_hi[1]);
-        const Real zc = myhalf * (prob_lo[2] + prob_hi[2]);
+        const Real zc = myhalf * (phys_z_lo + phys_z_hi);
 
         const Real r  = std::sqrt((x-xc)*(x-xc) + (y-yc)*(y-yc) + (z-zc)*(z-zc));
 
         // Add temperature perturbations
-        if ((z <= pert_ref_height) && (T_0_Pert_Mag != zero)) {
+        if ((z_agl <= pert_ref_height) && (T_0_Pert_Mag != zero)) {
             Real rand_double = amrex::Random(engine); // Between zero and one
-            state_pert(i, j, k, RhoTheta_comp) = (rand_double*two - one)*T_0_Pert_Mag;
+            state_pert(i, j, k, RhoTheta_comp) = (rand_double*two - one_d)*T_0_Pert_Mag;
             if (!pert_rhotheta) {
                 // we're perturbing theta, not rho*theta
                 state_pert(i, j, k, RhoTheta_comp) *= r_hse(i,j,k);
@@ -83,16 +92,25 @@
         }
 
         // Set scalar = A_0*exp(-10r^2), where r is distance from center of domain
-        state_pert(i, j, k, RhoScalar_comp) = A_0 * exp(-amrex::Real(10.)*r*r);
+        state_pert(i, j, k, RhoScalar_comp) = A_0 * std::exp(-amrex::Real(10.)*r*r);
 
         // Set an initial value for SGS KE
+        //
+        // KE_decay_height is a depth of turbulence above the ground, so the profile
+        // is a function of height above the terrain surface, not of absolute z.  Over
+        // terrain higher than KE_decay_height the latter would clamp the decay factor
+        // to its floor at the ground -- exactly backwards.  On a flat mesh this is the
+        // height above geometry.prob_lo[2].  Under EB, z_cc is already measured
+        // from the EB surface, so the ground is at zero there (see z_sfc_nd).  Matches
+        // the surface height used by SurfaceLayer::init_tke_from_ustar.
         if (state_pert.nComp() > RhoKE_comp) {
             // Deardorff
             state_pert(i, j, k, RhoKE_comp) = r_hse(i,j,k) * KE_0;
             if (KE_decay_height > 0) {
                 // scale initial SGS kinetic energy with height
                 state_pert(i, j, k, RhoKE_comp) *= max(
-                    std::pow(1 - min(z/KE_decay_height,one), KE_decay_order), Real(1e-12));
+                    std::pow(1 - min(z_agl/KE_decay_height,one_d), KE_decay_order),
+                    amrex::Real(1e-12));
             }
         }
     });

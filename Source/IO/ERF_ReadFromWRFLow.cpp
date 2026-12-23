@@ -1,3 +1,6 @@
+/**
+ * \file ERF_ReadFromWRFLow.cpp
+ */
 #include "AMReX_FArrayBox.H"
 #include "ERF_NCWpsFile.H"
 #include "ERF_NCInterface.H"
@@ -7,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <ctime>
+#include <limits>
 #include <atomic>
 
 #include "ERF_DataStruct.H"
@@ -17,10 +21,10 @@ using namespace amrex;
 
 #ifdef ERF_USE_NETCDF
 
-Real
+double
 read_times_from_wrflow (const std::string& nc_low_file,
                         Vector<Vector<FArrayBox>>& low_data_zlo,
-                        Real& start_low_time, Real& final_low_time)
+                        double& start_low_time, double& final_low_time)
 {
     Print() << "Loading lower boundary data from NetCDF file " << std::endl;
 
@@ -28,8 +32,10 @@ read_times_from_wrflow (const std::string& nc_low_file,
 
     // *******************************************************************************
 
-    int ntimes;
-    Real timeInterval;
+    int ntimes = 0;
+    // With a single record there is no interval; the largest double makes
+    // elapsed_time / interval select that record (index 0) at every time
+    double timeInterval = std::numeric_limits<double>::max();
     const std::string dateTimeFormat = "%Y-%m-%d_%H:%M:%S";
 
     if (ParallelDescriptor::IOProcessor())
@@ -42,33 +48,33 @@ read_times_from_wrflow (const std::string& nc_low_file,
 
         ntimes = array_ts[0].get_vshape()[0];
 
-        auto dateStrLen = array_ts[0].get_vshape()[1];
-        char timeStamps[ntimes][dateStrLen];
+        Vector<std::string> timeStamps;
+        timeStamps.reserve(ntimes);
 
-        // Fill up the characters read
-        int str_len = static_cast<int>(dateStrLen);
-        for (int nt(0); nt < ntimes; nt++) {
-            for (int dateStrCt(0); dateStrCt < str_len; dateStrCt++) {
-                auto n = nt*dateStrLen + dateStrCt;
-                timeStamps[nt][dateStrCt] = *(array_ts[0].get_data() + n);
-            }
+        const char* data = array_ts[0].get_data();
+        auto dateStrLen  = array_ts[0].get_vshape()[1];
+
+        for (int nt = 0; nt < ntimes; ++nt) {
+            const char* begin = data + nt * dateStrLen;
+            timeStamps.emplace_back(begin, begin + dateStrLen);
         }
+
 
         Vector<std::time_t> epochTimes;
         for (int nt(0); nt < ntimes; nt++) {
-            std::string date(&timeStamps[nt][0], &timeStamps[nt][dateStrLen-1]+1);
+            std::string date = timeStamps[nt];
             auto epochTime = getEpochTime(date, dateTimeFormat);
             Print() << "  wrflow datetime " << nt << " : " << date << " " << epochTime << std::endl;
             epochTimes.push_back(epochTime);
 
             if (nt == 1) {
-                timeInterval = static_cast<Real>(epochTimes[1] - epochTimes[0]);
+                timeInterval = static_cast<double>(epochTimes[1] - epochTimes[0]);
             } else if (nt >= 1) {
-              AMREX_ALWAYS_ASSERT(static_cast<Real>(epochTimes[nt] - epochTimes[nt-1]) == timeInterval);
+                AMREX_ALWAYS_ASSERT(static_cast<double>(epochTimes[nt] - epochTimes[nt-1]) == timeInterval);
             }
         }
-        start_low_time = static_cast<Real>(epochTimes[0]);
-        final_low_time = static_cast<Real>(epochTimes[ntimes-1]);
+        start_low_time = static_cast<double>(epochTimes[0]);
+        final_low_time = static_cast<double>(epochTimes[ntimes-1]);
     }
 
     ParallelDescriptor::Bcast(&start_low_time,1,ioproc);
@@ -86,14 +92,23 @@ read_times_from_wrflow (const std::string& nc_low_file,
     return timeInterval;
 }
 
+/**
+ * Read time slice itime of the SST in a wrflow file into low_data_zlo[itime], on the 2D box
+ * of cells the file covers: the domain for level 0, or the nest box for a finer level.
+ *
+ * @param[in]    itime        time slice to read
+ * @param[in]    nc_low_file  name of the wrflow file
+ * @param[in]    box          cells the file covers (only its lower z index is used)
+ * @param[inout] low_data_zlo data read, by time slice and variable
+ */
 void
-read_from_wrflow (const int itime, const std::string& nc_low_file, const Box& domain,
+read_from_wrflow (const int itime, const std::string& nc_low_file, const Box& box,
                   Vector<Vector<FArrayBox>>& low_data_zlo)
 {
     int ioproc = ParallelDescriptor::IOProcessorNumber();  // I/O rank
                                                            //
-    const auto& lo = domain.loVect();
-    const auto& hi = domain.hiVect();
+    const auto& lo = box.loVect();
+    const auto& hi = box.hiVect();
 
     IntVect plo(lo);
     IntVect phi(hi);
@@ -140,7 +155,14 @@ read_from_wrflow (const int itime, const std::string& nc_low_file, const Box& do
             Array4<Real> fab_arr = low_data_zlo[itime][iv].array();
 
             // dims: (Time, south_north, west_east)
+            int ns1 = tslice[iv].get_vshape()[1];
             int ns2 = tslice[iv].get_vshape()[2];
+            if (ns2 != pbx_zlo.length(0) || ns1 != pbx_zlo.length(1)) {
+                Abort("read_from_wrflow: " + nc_var_names[iv] + " in " + nc_low_file + " is " +
+                      std::to_string(ns2) + " x " + std::to_string(ns1) + " but the cells it must fill (" +
+                      std::to_string(pbx_zlo.length(0)) + " x " + std::to_string(pbx_zlo.length(1)) +
+                      ") do not match");
+            }
 
             long num_pts  = low_data_zlo[itime][iv].box().numPts();
             int ioff      = low_data_zlo[itime][iv].smallEnd()[0];
@@ -167,7 +189,8 @@ read_from_wrflow (const int itime, const std::string& nc_low_file, const Box& do
 }
 
 void
-update_sst_tsk (const int itime,
+update_sst_tsk (const int lev,
+                const int itime,
                 const Geometry& geom,
                 const BoxArray& ba2d_lev,
                 Vector<std::unique_ptr<MultiFab>>& sst_lev,
@@ -175,23 +198,21 @@ update_sst_tsk (const int itime,
                 std::unique_ptr<SurfaceLayer>& SurfLayer,
                 const Vector<Vector<FArrayBox>>& low_data_zlo,
                 const MultiFab& cons,
-                const MultiFab& mf_PSFC_lev,
-                const Real rdOcp,
                 std::unique_ptr<iMultiFab>& lmask,
                 const bool /*use_moist*/)
 {
-    auto& domain = geom.Domain();
-
     // Temporary MFs for derived quantities
     auto& dm    = cons.DistributionMap();
     IntVect ng  = cons.nGrowVect();
     IntVect ngv = ng; ngv[2] = 0;
 
-    // Bounds limiting
-    int ilo = domain.smallEnd()[0];
-    int ihi = domain.bigEnd()[0];
-    int jlo = domain.smallEnd()[1];
-    int jhi = domain.bigEnd()[1];
+    // Bounds limiting: to the cells the file covers, which are the domain at level 0 and the
+    // nest box at a finer level
+    const Box& src_box = low_data_zlo[itime][0].box();
+    int ilo = src_box.smallEnd(0);
+    int ihi = src_box.bigEnd(0);
+    int jlo = src_box.smallEnd(1);
+    int jhi = src_box.bigEnd(1);
 
     if (itime > 0) {
         sst_lev[itime] = std::make_unique<MultiFab>(ba2d_lev,dm,1,ngv);
@@ -204,8 +225,8 @@ update_sst_tsk (const int itime,
         MultiFab::Copy(*tsk_lev[itime],*tsk_lev[0],0,0,1,tsk_lev[0]->nGrowVect());
 
         if (SurfLayer) {
-            SurfLayer->update_sst_ptr(0, itime, sst_lev[itime].get());
-            SurfLayer->update_tsk_ptr(0, itime, tsk_lev[itime].get());
+            SurfLayer->update_sst_ptr(lev, itime, sst_lev[itime].get());
+            SurfLayer->update_tsk_ptr(lev, itime, tsk_lev[itime].get());
         }
     }
 
@@ -219,13 +240,11 @@ update_sst_tsk (const int itime,
         const Array4<      Real>& sst_arr   = sst_fab.array();
         const Array4<      Real>& tsk_arr   = tsk_fab.array();
         const Array4<const Real>& src_arr   = src.const_array();
-        const Array4<const Real>& psfc_arr  = mf_PSFC_lev.const_array(mfi);
         const Array4<const  int>& lmask_arr = (lmask) ? lmask->const_array(mfi) : Array4<const int> {};
 
-        // For simplicity, assume constant surface pressure = p0
-        // ==> surface theta == SST.
-        // We convert to theta for the surface layer scheme using the
-        // the initial surface pressure since it's not available in the wrflowinp file
+        // The SST is kept as the absolute temperature [K] of the file.  The surface layer
+        // converts it to potential temperature with the current surface pressure each
+        // time it fills t_surf, so no surface pressure is needed here.
 
         ParallelFor(gtbx, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept
         {
@@ -233,7 +252,7 @@ update_sst_tsk (const int itime,
             int lj = min(max(j, jlo), jhi);
 
             bool is_land = (lmask_arr) ? lmask_arr(li,lj,0) : true;
-            sst_arr(i,j,0) = getThgivenTandP(src_arr(li,lj,0), psfc_arr(li,lj,0), rdOcp);
+            sst_arr(i,j,0) = src_arr(li,lj,0);
             if (!is_land && std::abs(sst_arr(i,j,0)) < Real(400.0)) {
                 tsk_arr(i,j,0) = sst_arr(i,j,0);
             }

@@ -1,5 +1,5 @@
 # ------------------  INPUTS TO MAIN PROGRAM  -------------------
-erf.anelastic = 1
+erf.compressibility_type = Anelastic
 erf.use_fft = 1
 
 stop_time = 600.0
@@ -10,11 +10,11 @@ fabarray.mfiter_tile_size = 1024 1024 1024
 
 # PROBLEM SIZE & GEOMETRY
 geometry.prob_lo        = -3000  -3000.  0.
-geometry.prob_hi        =  3000   3000.  440.   # uniform computational grid (physical zhi ~ 770 m due to stretching)
-amr.n_cell              =  300    300    22     # stretching ratio: 1.05
+geometry.prob_hi        =  3000   3000.  440.   # uniform computational grid (physical zhi ~ 749 m due to stretching)
+#amr.n_cell              =  300    300    22     # stretching ratio: 1.05
 amr.n_cell              =  300    300    18     # stretching ratio: 1.08
 
-erf.grid_stretching_ratio = 1.05
+#erf.grid_stretching_ratio = 1.05
 erf.grid_stretching_ratio = 1.08
 erf.initial_dz = 20.0
 
@@ -35,7 +35,7 @@ erf.terrain_smoothing = 0  # default
 # BOUNDARY CONDITIONS
 zlo.type              = "surface_layer"
 erf.most.z0           = 0.03  # "grass", Wagenbrenner 2019
-erf.most.surf_temp    = 300.0 # initial value, should match input_sounding
+erf.most.pot_surf_temp = 300.0 # initial value, should match input_sounding
 
 zhi.type              = "SlipWall"
 
@@ -69,7 +69,7 @@ erf.cfl = 0.45
 erf.sum_interval    = 1       # timesteps between computing mass
 erf.v               = 1       # verbosity in ERF.cpp
 amr.v               = 1       # verbosity in Amr.cpp
-erf.mg_v            = 1       # linear solver verbosity
+#erf.mg_v            = 1       # linear solver verbosity
 erf.mg_v            = 2       # linear solver verbosity
 
 # REFINEMENT / REGRIDDING
@@ -105,6 +105,7 @@ erf.use_gravity = true
 
 # Turbulence closure
 erf.rans_type       = "kEqn"
+erf.dirichlet_k     = true # wall k from u* (AL01 Eq. 16); see Canonical_RANS
 erf.sigma_k         = 1.0
 erf.max_geom_lscale = 30.0 # ~ kappa * (0.1 * zi)
 

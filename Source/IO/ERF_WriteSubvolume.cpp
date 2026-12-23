@@ -1,6 +1,10 @@
+/**
+ * \file ERF_WriteSubvolume.cpp
+ */
 #include <ERF_EOS.H>
 #include <ERF.H>
 #include <ERF_EpochTime.H>
+#include <ERF_PlotfileSelection.H>
 #include <AMReX_ParmParse.H>
 
 using namespace amrex;
@@ -40,36 +44,23 @@ ERF::setSubVolVariables (const std::string& pp_subvol_var_names,
     // since they may be in any order in the input list
     Vector<std::string> tmp_plot_names;
 
+    // NOTE: raw state names are selected with exactly the same predicate the 3D
+    //       plotfile uses, so the two output paths cannot drift.  It answers from
+    //       the allocated width for the dry components and for the non-water
+    //       species some schemes carry above the moist window, and from the
+    //       moisture map inside that window -- a "rhoQn" the model does not carry
+    //       would otherwise be read out of bounds when we ParallelCopy it below.
+    const MoistureComponentIndices& mi = solverChoice.moisture_indices;
+
+    erf_plotfile::Plot3DSelectionCapabilities capabilities;
+    erf_plotfile::plot3d_set_state_capabilities(capabilities,
+                                                mi,
+                                                micro->Get_Qstate_Moist_Size(),
+                                                micro->Get_Qstate_Size());
+
     for (int i = 0; i < cons_names.size(); ++i) {
         if ( containerHasElement(subvol_var_names, cons_names[i]) ) {
-            if (solverChoice.moisture_type == MoistureType::None) {
-                if (cons_names[i] != "rhoQ1" && cons_names[i] != "rhoQ2" && cons_names[i] != "rhoQ3" &&
-                    cons_names[i] != "rhoQ4" && cons_names[i] != "rhoQ5" && cons_names[i] != "rhoQ6")
-                {
-                    tmp_plot_names.push_back(cons_names[i]);
-                }
-            } else if (solverChoice.moisture_type == MoistureType::Kessler) { // allow rhoQ1, rhoQ2, rhoQ3
-                if (cons_names[i] != "rhoQ4" && cons_names[i] != "rhoQ5" && cons_names[i] != "rhoQ6")
-                {
-                    tmp_plot_names.push_back(cons_names[i]);
-                }
-            } else if ( (solverChoice.moisture_type == MoistureType::SatAdj) ||
-                        (solverChoice.moisture_type == MoistureType::SAM_NoPrecip_NoIce) ||
-                        (solverChoice.moisture_type == MoistureType::Kessler_NoRain) ) { // allow rhoQ1, rhoQ2
-                if (cons_names[i] != "rhoQ3" && cons_names[i] != "rhoQ4" &&
-                    cons_names[i] != "rhoQ5" && cons_names[i] != "rhoQ6")
-                {
-                    tmp_plot_names.push_back(cons_names[i]);
-                }
-            } else if ( (solverChoice.moisture_type == MoistureType::Morrison_NoIce) ||
-                        (solverChoice.moisture_type == MoistureType::SAM_NoIce     ) ) { // allow rhoQ1, rhoQ2, rhoQ4
-                if (cons_names[i] != "rhoQ3" && cons_names[i] != "rhoQ5" && cons_names[i] != "rhoQ6")
-                {
-                    tmp_plot_names.push_back(cons_names[i]);
-                }
-            } else
-            {
-                // For moisture_type SAM and Morrison we have all six variables
+            if ( erf_plotfile::plot3d_fixed_variable_available(cons_names[i], capabilities) ) {
                 tmp_plot_names.push_back(cons_names[i]);
             }
         }
@@ -86,54 +77,39 @@ ERF::setSubVolVariables (const std::string& pp_subvol_var_names,
         tmp_plot_names.push_back("z_velocity");
     }
 
+    // The physical height of each cell center, on any mesh: the plotfile itself holds only
+    // the computational coordinates, which are not the height on a stretched or terrain-fitted
+    // mesh, so there it is always written
+    if (containerHasElement(subvol_var_names, "z_phys") ||
+        SolverChoice::mesh_type != MeshType::ConstantDz) {
+        tmp_plot_names.push_back("z_phys");
+    }
+
     //
     // If the model we are running doesn't have the variable listed in the inputs file,
     //     just ignore it rather than aborting
     //
-    for (int i = 0; i < derived_subvol_names.size(); ++i) {
-        if ( containerHasElement(subvol_var_names, derived_names[i]) ) {
-            bool ok_to_add = ( (solverChoice.terrain_type == TerrainType::ImmersedForcing) ||
-                               (derived_names[i] != "terrain_IB_mask") );
-            ok_to_add     &= ( (SolverChoice::terrain_type == TerrainType::StaticFittedMesh) ||
-                               (SolverChoice::terrain_type == TerrainType::MovingFittedMesh) ||
-                               (derived_names[i] != "detJ") );
-            ok_to_add     &= ( (SolverChoice::terrain_type == TerrainType::StaticFittedMesh) ||
-                               (SolverChoice::terrain_type == TerrainType::MovingFittedMesh) ||
-                               (derived_names[i] != "z_phys") );
-            if (ok_to_add)
+    // NOTE: we walk "derived_names" (not "derived_subvol_names") because the names must be
+    //       pushed in the order WriteSubvolume computes them, and that order is the
+    //       "derived_names" order.  "derived_subvol_names" is the unordered allow-list of
+    //       the derived quantities WriteSubvolume knows how to fill.
+    //
+    // NOTE: there are no terrain-dependent names to gate here -- "z_phys" is handled
+    //       above, and "detJ" and "terrain_IB_mask" are not in "derived_subvol_names", so
+    //       WriteSubvolume cannot fill them and they never reach this loop.
+    //
+    for (int i = 0; i < derived_names.size(); ++i) {
+        if ( containerHasElement(subvol_var_names,     derived_names[i]) &&
+             containerHasElement(derived_subvol_names, derived_names[i]) ) {
+            // NOTE: WriteSubvolume only computes "mucape" for a moist run, so it must not be
+            //       named for a dry one even though the kernel itself is dry-safe.  The
+            //       moisture map does not govern that name -- the 3D plotfile writes it for
+            //       dry runs too -- so it is gated here rather than in has_derived_var().
+            const bool ok_to_add = ( mi.has_moisture() || (derived_names[i] != "mucape") );
+            if (ok_to_add && mi.has_derived_var(derived_names[i]))
             {
-                if (solverChoice.moisture_type == MoistureType::None) { // no moist quantities allowed
-                    if (derived_names[i] != "qv" && derived_names[i] != "qc"    && derived_names[i] != "qrain"  &&
-                        derived_names[i] != "qi" && derived_names[i] != "qsnow" && derived_names[i] != "qgraup" &&
-                        derived_names[i] != "qt" && derived_names[i] != "qn"    && derived_names[i] != "qp" &&
-                        derived_names[i] != "rain_accum" && derived_names[i] != "snow_accum" && derived_names[i] != "graup_accum")
-                    {
-                        tmp_plot_names.push_back(derived_names[i]);
-                    }
-                } else if ( (solverChoice.moisture_type == MoistureType::Kessler       ) ||
-                            (solverChoice.moisture_type == MoistureType::Morrison_NoIce) ||
-                            (solverChoice.moisture_type == MoistureType::SAM_NoIce     ) ) { // allow qv, qc, qrain
-                    if (derived_names[i] != "qi" && derived_names[i] != "qsnow" && derived_names[i] != "qgraup" &&
-                        derived_names[i] != "snow_accum" && derived_names[i] != "graup_accum")
-                    {
-                        tmp_plot_names.push_back(derived_names[i]);
-                    }
-                } else if ( (solverChoice.moisture_type == MoistureType::SatAdj) ||
-                            (solverChoice.moisture_type == MoistureType::SAM_NoPrecip_NoIce) ||
-                            (solverChoice.moisture_type == MoistureType::Kessler_NoRain) ) { // allow qv, qc
-                    if (derived_names[i] != "qrain"  &&
-                        derived_names[i] != "qi" && derived_names[i] != "qsnow" && derived_names[i] != "qgraup" &&
-                        derived_names[i] != "qp" &&
-                        derived_names[i] != "rain_accum" && derived_names[i] != "snow_accum" && derived_names[i] != "graup_accum")
-                    {
-                        tmp_plot_names.push_back(derived_names[i]);
-                    }
-                } else
-                {
-                    // For moisture_type SAM and Morrison we have all moist quantities
-                    tmp_plot_names.push_back(derived_names[i]);
-                }
-            } // use_terrain?
+                tmp_plot_names.push_back(derived_names[i]);
+            }
         } // hasElement
     }
 
@@ -211,6 +187,14 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
         amrex::Abort("WriteSubvolume:Box requested is larger than the existing domain");
     }
 
+    // The fields are copied from the valid cells of this level, so its grids must cover the
+    // box (always true at level 0; a refined level may cover only part of the domain)
+    if (!grids[lev_for_sub].contains(bx))
+    {
+        amrex::Abort("WriteSubvolume:Box requested is not covered by the grids of level " +
+                     std::to_string(lev_for_sub) + ", whose resolution it matches");
+    }
+
     Vector<int> cs(AMREX_SPACEDIM);
     int count = pp.countval("chunk_size");
     if (count > 0) {
@@ -243,7 +227,12 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
     // First, copy any of the conserved state variables into the output plotfile
     for (int i = 0; i < cons_names.size(); ++i) {
         if (containerHasElement(subvol_var_names, cons_names[i])) {
-            mf.ParallelCopy(vars_new[lev_for_sub][Vars::cons],i,mf_comp,1,1,0);
+            // the component behind the name, rather than its place in the name list
+            const int cons_comp = erf_plotfile::plot3d_conserved_component_index(cons_names[i]);
+            AMREX_ALWAYS_ASSERT(cons_comp >= 0 && cons_comp < vars_new[lev_for_sub][Vars::cons].nComp());
+            // valid cells only: the subvolume lies inside the domain, so every output cell is a
+            // valid source cell, and a ghost cell of a neighboring box may be out of date
+            mf.ParallelCopy(vars_new[lev_for_sub][Vars::cons],cons_comp,mf_comp,1,0,0);
             mf_comp++;
         }
     }
@@ -275,6 +264,13 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
 
     // *****************************************************************************************
 
+    if (containerHasElement(subvol_var_names, "z_phys")) {
+        mf.ParallelCopy(*z_phys_cc[lev_for_sub],0,mf_comp,1,0,0);
+        mf_comp++;
+    }
+
+    // *****************************************************************************************
+
     // Finally, check for any derived quantities and compute them, inserting
     // them into our output multifab
     auto calculate_derived = [&](const std::string& der_name,
@@ -283,16 +279,22 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
     {
         if (containerHasElement(subvol_var_names, der_name)) {
             MultiFab dmf(src_mf.boxArray(), src_mf.DistributionMap(), 1, 0);
+            //
+            // NOTE: we must not tile in z here because some of the derived quantities
+            //       ("precipitable", "mucape") are whole-column operations and require
+            //       the full column in each box
+            //
 #ifdef _OPENMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
-            for (MFIter mfi(dmf, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            for (MFIter mfi(dmf, TileNoZ()); mfi.isValid(); ++mfi)
             {
                 const Box& tbx = mfi.tilebox();
                 auto& dfab = dmf[mfi];
                 auto& sfab = src_mf[mfi];
                 auto& zfab = (*z_phys_cc[lev_for_sub])[mfi];
-                der_function(tbx, dfab, 0, 1, sfab, zfab, Geom(lev_for_sub), t_new[0], nullptr, lev_for_sub);
+                der_function(tbx, dfab, 0, 1, sfab, zfab, Geom(lev_for_sub),
+                             static_cast<Real>(t_new[0]), nullptr, lev_for_sub);
             }
             mf.ParallelCopy(dmf,0,mf_comp,1,0,0);
             mf_comp++;
@@ -304,7 +306,11 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
     //       defined in ERF.H
     // *****************************************************************************************
 
-    if (solverChoice.moisture_type != MoistureType::None) {
+    // NOTE: the moisture map is the authority on what moist data exists, the same
+    //       test setSubVolVariables used when it selected these names.
+    const MoistureComponentIndices& mi = solverChoice.moisture_indices;
+
+    if (mi.has_moisture()) {
         calculate_derived("temp",    vars_new[lev_for_sub][Vars::cons], derived::erf_dermoisttemp);
     } else {
         calculate_derived("temp",    vars_new[lev_for_sub][Vars::cons], derived::erf_dertemp);
@@ -313,14 +319,14 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
     calculate_derived("KE",          vars_new[lev_for_sub][Vars::cons], derived::erf_derKE);
     calculate_derived("scalar",      vars_new[lev_for_sub][Vars::cons], derived::erf_derscalar);
     calculate_derived("soundspeed",  vars_new[lev_for_sub][Vars::cons], derived::erf_dersoundspeed);
-    if (solverChoice.moisture_type != MoistureType::None) {
+    if (mi.has_moisture()) {
         calculate_derived("precipitable", vars_new[lev_for_sub][Vars::cons], derived::erf_derprecipitable);
         calculate_derived("mucape",      vars_new[lev_for_sub][Vars::cons], derived::erf_dermucape);
     }
 
     // *****************************************************************************************
 
-    Real time = t_new[lev_for_sub];
+    double time = t_new[lev_for_sub];
 
     std::string sf = subvol_file + "_" + std::to_string(isub);
     std::string subvol_filename;
@@ -333,6 +339,6 @@ ERF::WriteSubvolume (int isub,Vector<std::string> subvol_var_names)
     }
 
     amrex::Print() <<"Writing subvolume into " << subvol_filename << std::endl;
-    WriteSingleLevelPlotfile(subvol_filename,mf,varnames,geom[lev_for_sub],time,istep[0]);
+    WriteSingleLevelPlotfile(subvol_filename,mf,varnames,geom[lev_for_sub],static_cast<amrex::Real>(time),istep[0]);
 
 }

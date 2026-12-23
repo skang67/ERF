@@ -33,13 +33,26 @@ void SatAdj::Init (const MultiFab& cons_in,
 }
 
 /**
- * Initializes the Microphysics module.
+ * Copies conserved ERF state into SatAdj's internal specific variables.
+ * rho is copied but not modified by SatAdj.
+ * theta, qv, and qc are formed by dividing conserved densities by rho.
+ * tabs and pressure are diagnosed from the same conserved state snapshot.
+ * pressure is converted from Pa to mbar/hPa for saturation helper calls.
  *
  * @param[in] cons_in Conserved variables input
  */
 void SatAdj::Copy_State_to_Micro (const MultiFab& cons_in)
 {
-    // Get the temperature, density, theta, qt and qp from input
+    Update_Micro_Vars(const_cast<MultiFab&>(cons_in), nullptr);
+}
+
+void SatAdj::Update_Micro_Vars (MultiFab& cons_in,
+                                const MultiFab* base_state)
+{
+    assert_base_state_available(base_state);
+    const bool use_anelastic_reference_pressure =
+        m_use_anelastic_reference_pressure;
+    const Real rdOcp = m_rdOcp;
     for (MFIter mfi(cons_in); mfi.isValid(); ++mfi) {
         const auto& tbx = mfi.tilebox();
 
@@ -52,22 +65,32 @@ void SatAdj::Copy_State_to_Micro (const MultiFab& cons_in)
         auto theta_array = mic_fab_vars[MicVar_SatAdj::theta]->array(mfi);
         auto tabs_array  = mic_fab_vars[MicVar_SatAdj::tabs]->array(mfi);
         auto pres_array  = mic_fab_vars[MicVar_SatAdj::pres]->array(mfi);
+        const auto base_array = base_state ? base_state->const_array(mfi) : Array4<Real const>{};
 
-        // Get pressure, theta, temperature, density, and qt, qp
+        // Use local scalars so temperature and pressure are diagnosed from the same
+        // conserved state values copied into the microphysics arrays. This avoids
+        // hidden read-after-write dependencies inside the kernel body.
         ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            rho_array(i,j,k)   = states_array(i,j,k,Rho_comp);
-            theta_array(i,j,k) = states_array(i,j,k,RhoTheta_comp)/states_array(i,j,k,Rho_comp);
-            qv_array(i,j,k)    = states_array(i,j,k,RhoQ1_comp)/states_array(i,j,k,Rho_comp);
-            qc_array(i,j,k)    = states_array(i,j,k,RhoQ2_comp)/states_array(i,j,k,Rho_comp);
+            const Real rho      = states_array(i,j,k,Rho_comp);
+            const Real rhoTheta = states_array(i,j,k,RhoTheta_comp);
+            const Real qv       = states_array(i,j,k,RhoQ1_comp) / rho;
+            const Real qc       = states_array(i,j,k,RhoQ2_comp) / rho;
+            const Real theta    = rhoTheta / rho;
 
-            tabs_array(i,j,k)  = getTgivenRandRTh(states_array(i,j,k,Rho_comp),
-                                                  states_array(i,j,k,RhoTheta_comp),
-                                                  qv_array(i,j,k));
-
-            // Pressure in [mbar] for qsat evaluation
-            pres_array(i,j,k)  = getPgivenRTh(states_array(i,j,k,RhoTheta_comp), qv_array(i,j,k)) * Real(0.01);
+            rho_array(i,j,k)   = rho;
+            theta_array(i,j,k) = theta;
+            qv_array(i,j,k)    = qv;
+            qc_array(i,j,k)    = qc;
+            if (use_anelastic_reference_pressure) {
+                const Real p0 = base_array(i,j,k,BaseState::p0_comp);
+                tabs_array(i,j,k) = getTgivenPandTh(p0, theta, rdOcp);
+                pres_array(i,j,k) = p0 * Real(0.01);
+            } else {
+                tabs_array(i,j,k)  = getTgivenRandRTh(rho, rhoTheta, qv);
+                // Pressure is stored in mbar/hPa because erf_qsatw expects that unit.
+                pres_array(i,j,k)  = getPgivenRTh(rhoTheta, qv) * Real(0.01);
+            }
         });
     }
 }
-

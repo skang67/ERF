@@ -34,6 +34,7 @@ zhi.type = "SlipWall"
 
 # TIME STEP CONTROL
 erf.fixed_dt           = 2.5 # fixed time step depending on grid resolution
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 erf.fixed_mri_dt_ratio = 4
 
 # DIAGNOSTICS & VERBOSITY
@@ -108,9 +109,10 @@ erf.buoyancy_type   = 1
 super_droplets_moisture.stable_redistribute = true
 super_droplets_moisture.place_randomly_in_cells = false
 
-super_droplets_moisture.initial_distribution_type = "uniform"
+super_droplets_moisture.distribution_type = "uniform"
 super_droplets_moisture.diagnostics_interval = 1
 super_droplets_moisture.coalescence_kernel = "Halls"
+super_droplets_moisture.kernel_relative_velocity = "absolute_velocity"
 super_droplets_moisture.aerosols = NH4HSO4
 super_droplets_moisture.density_scaling = true
 

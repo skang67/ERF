@@ -3,7 +3,6 @@ erf.prob_name = "Particles Over Flat Ground"
 
 erf.init_type = Isentropic
 
-
 max_step =  10
 
 amrex.fpe_trap_invalid = 1
@@ -37,6 +36,7 @@ tracer_particles.place_randomly_in_cells = false
 
 # TIME STEP CONTROL
 erf.fixed_dt           = 1E-3
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 erf.fixed_mri_dt_ratio = 12
 
 # DIAGNOSTICS & VERBOSITY
@@ -59,10 +59,6 @@ erf.plot_vars_1     = density x_velocity y_velocity z_velocity pressure theta pr
 # SOLVER CHOICE
 erf.use_gravity = true
 erf.les_type = "None"
-
-# MULTILEVEL
-amr.max_level = 0
-
 
 erf.dycore_horiz_adv_type  = Centered_2nd
 erf.dycore_vert_adv_type   = Centered_2nd

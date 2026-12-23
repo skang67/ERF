@@ -1,1 +1,12 @@
 This is the Barbados Oceanographic and Meteorological Experiment (BOMEX) simulation as described in Siebesma et. al (2003) https://doi.org/10.1175/1520-0469(2003)60<1201:ALESIS>2.0.CO;2
+
+The current inputs file, "inputs_bomex", uses the compressible formulation of the equations
+with the SAM moisture model and the Smagorinsky LES model.
+
+The initial state is defined using the values read from the file "input_sounding" with additional
+perturbations as defined by prob_type = BOMEX.
+
+"inputs_bomex_mynnedmf" runs the case as a near single column (4 x 4 x 100, dx = 2 km) with the
+MYNN-EDMF PBL scheme (erf.pbl_type = MYNNEDMF, tendency coupling), the prescribed BOMEX surface
+fluxes over water, and no initial perturbations.  Averaged over hours 3-6 it matches WRF
+v4.6.1's MYNN-EDMF run as a single column with the same setup.

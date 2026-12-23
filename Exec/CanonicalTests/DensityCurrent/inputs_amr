@@ -9,11 +9,11 @@ amr.blocking_factor_x = 16
 amr.blocking_factor_y = 1
 amr.blocking_factor_z = 16
 
-#erf.anelastic   = 1
+#erf.compressibility_type = Anelastic
 #erf.check_file  = chka
 #erf.plot_file_1 = plta
 
-erf.anelastic   = 0
+erf.compressibility_type = FullyCompressible
 erf.check_file  = chk
 erf.plot_file_1 = plt
 
@@ -58,6 +58,12 @@ erf.plot_vars_1     = density x_velocity y_velocity z_velocity pressure theta pr
 erf.use_gravity  = true
 erf.use_coriolis = false
 
+# The level-1 grids tagged by lo_theta are stacked in z, so a column of the domain is
+# covered by more than one box.  The implicit vertical diffusion solve inverts one
+# tridiagonal system per column and so cannot be used on such a decomposition; do the
+# vertical diffusion explicitly instead.
+erf.vert_implicit_fac = 0 0 0
+
 erf.les_type         = "None"
 #
 # Diffusion coefficient from Straka, K = 75 m^2/s
@@ -70,7 +76,6 @@ erf.c_p = 1004.0
 
 # PROBLEM PARAMETERS (optional)
 prob.T_0 = 300.0
-prob.U_0 = 0.0
 
 ################################ MULTILEVEL ################################
 amr.ref_ratio_vect = 2 1 2

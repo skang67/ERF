@@ -1,13 +1,16 @@
 #include <ERF_GeneralAD.H>
 #include <ERF_IndexDefines.H>
+#include <ERF_LengthScaleCellSize.H>
 #include <ERF_Interpolation_1D.H>
-#include <ERF_Constants.H>
+#include <algorithm>
+#include <cmath>
+#include <ERF_NumericalConstants.H>
 
 using namespace amrex;
 
 void
 GeneralAD::advance (const Geometry& geom,
-                    const Real& dt_advance,
+                    const double& dt_advance,
                     MultiFab& cons_in,
                     MultiFab& mf_vars_generalAD,
                     MultiFab& U_old,
@@ -15,26 +18,33 @@ GeneralAD::advance (const Geometry& geom,
                     MultiFab& W_old,
                     const MultiFab& mf_Nturb,
                     const MultiFab& mf_SMark,
-                    const Real& time)
+                    const MultiFab* z_phys_nd,
+                    const MultiFab* z_phys_cc,
+                    const double& time)
 {
     AMREX_ALWAYS_ASSERT(W_old.nComp() > 0);
     AMREX_ALWAYS_ASSERT(mf_Nturb.nComp() > 0);
     AMREX_ALWAYS_ASSERT(mf_vars_generalAD.nComp() > 0);
     AMREX_ALWAYS_ASSERT(time > -one);
+    amrex::ignore_unused(z_phys_nd);
     compute_freestream_velocity(cons_in, U_old, V_old, mf_SMark);
-    source_terms_cellcentered(geom, cons_in, mf_SMark, mf_vars_generalAD);
+    source_terms_cellcentered(geom, cons_in, mf_SMark, mf_vars_generalAD, z_phys_cc);
     update(dt_advance, cons_in, U_old, V_old, W_old, mf_vars_generalAD);
-    compute_power_output(time);
+    // With mesh refinement, advance is called for every level and substep. The power
+    // output is written only from level 0, i.e. once per coarse time step
+    if (m_write_power_output) {
+        compute_power_output(time);
+    }
 }
 
 void
-GeneralAD::compute_power_output (const Real& time)
+GeneralAD::compute_power_output (const double& time)
 {
      get_turb_loc(xloc, yloc);
      get_turb_spec(rotor_rad, hub_height, thrust_coeff_standing,
                   wind_speed, thrust_coeff, power);
 
-     const int n_spec_table = wind_speed.size();
+     const int n_spec_table = static_cast<int>(wind_speed.size());
   // Compute power based on the look-up table
 
     if (ParallelDescriptor::IOProcessor()){
@@ -44,10 +54,22 @@ GeneralAD::compute_power_output (const Real& time)
             std::cerr << "Error opening file!" << std::endl;
             Abort("Could not open file to write power output in ERF_AdvanceSimpleAD.cpp");
         }
+        // Outside the range of the table, the extrapolated power is limited to
+        // [0, max power in the table], so that a turbine below cut-in does not
+        // produce negative power
+        const Real max_power = (n_spec_table > 0) ? *std::max_element(power.begin(), power.end()) : zero;
         Real total_power = zero;
-        for(int it=0; it<xloc.size(); it++){
-            Real avg_vel = freestream_velocity[it]/(disk_cell_count[it] + 1e-10);
+        for(int it=0; it<static_cast<int>(xloc.size()); it++){
+            // A turbine whose sampling disk has no cells (for eg. the disk is outside
+            // the domain) has no freestream velocity, and does not contribute
+            if (n_spec_table == 0 || disk_cell_count[it] <= zero) {
+                continue;
+            }
+            Real avg_vel = freestream_velocity[it]/disk_cell_count[it];
             Real turb_power = interpolate_1d(wind_speed.data(), power.data(), avg_vel, n_spec_table);
+            if (avg_vel < wind_speed[0] || avg_vel > wind_speed[n_spec_table-1]) {
+                turb_power = std::max(zero, std::min(turb_power, max_power));
+            }
             total_power = total_power + turb_power;
         }
         file << time << " " << total_power << "\n";
@@ -57,7 +79,7 @@ GeneralAD::compute_power_output (const Real& time)
 
 
 void
-GeneralAD::update (const Real& dt_advance,
+GeneralAD::update (const double& dt_advance,
                    MultiFab& cons_in,
                    MultiFab& U_old,
                    MultiFab& V_old,
@@ -123,7 +145,12 @@ void GeneralAD::compute_freestream_velocity (const MultiFab& cons_in,
         auto SMark_array    = mf_SMark.array(mfi);
         auto u_vel          = U_old.array(mfi);
         auto v_vel          = V_old.array(mfi);
-        Box tbx = mfi.nodaltilebox(0);
+        // NOTE: this reduction is driven by the cell-centered SMark, so it must
+        //       run over the cell-centered tilebox. Using nodaltilebox(0) here
+        //       would include the plane at bigEnd(0)+1, which is a ghost cell of
+        //       this box and a valid cell of its x-neighbor, and so would count
+        //       that plane twice in the sums below.
+        Box tbx = mfi.tilebox();
 
         ParallelFor(tbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
 
@@ -144,16 +171,16 @@ void GeneralAD::compute_freestream_velocity (const MultiFab& cons_in,
 
     // Reduce the data on every processor
     amrex::ParallelAllReduce::Sum(freestream_velocity.data(),
-                                  freestream_velocity.size(),
+                                  static_cast<int>(freestream_velocity.size()),
                                   amrex::ParallelContext::CommunicatorAll());
 
     amrex::ParallelAllReduce::Sum(freestream_phi.data(),
-                                  freestream_phi.size(),
+                                  static_cast<int>(freestream_phi.size()),
                                   amrex::ParallelContext::CommunicatorAll());
 
 
    amrex::ParallelAllReduce::Sum(disk_cell_count.data(),
-                                 disk_cell_count.size(),
+                                 static_cast<int>(disk_cell_count.size()),
                                  amrex::ParallelContext::CommunicatorAll());
 
     get_turb_loc(xloc, yloc);
@@ -265,19 +292,19 @@ compute_source_terms_Fn_Ft (const Real rad,
         Cn = Cl*std::cos(psi) + Cd*std::sin(psi);
         Ct = Cl*std::sin(psi) - Cd*std::cos(psi);
 
-        ftip = B*(rtip-rad)/(two*rad*std::sin(psi)+1e-10);
-        fhub = B*(rad-rhub)/(two*rad*std::sin(psi)+1e-10);
+        ftip = B*(rtip-rad)/(two*rad*std::sin(psi)+Real(1e-10));
+        fhub = B*(rad-rhub)/(two*rad*std::sin(psi)+Real(1e-10));
 
         AMREX_ALWAYS_ASSERT(std::fabs(std::exp(-fhub))<=one);
         AMREX_ALWAYS_ASSERT(std::fabs(std::exp(-ftip))<=one);
 
         F = two/PI*(std::acos(std::exp(-ftip)) + std::acos(std::exp(-fhub)) );
 
-        at_new = one/ ( Real(4.0)*F*std::sin(psi)*std::cos(psi)/(s*Ct+1e-10) - one );
-        an_new = one/ ( one + Real(4.0)*F*std::pow(std::sin(psi),2)/(s*Cn + 1e-10) );
+        at_new = one/ ( Real(4.0)*F*std::sin(psi)*std::cos(psi)/(s*Ct+Real(1e-10)) - one );
+        an_new = one/ ( one + Real(4.0)*F*amrex::Math::powi<2>(std::sin(psi))/(s*Cn + Real(1e-10)) );
         at_new = std::max(Real(0.), at_new);
 
-        if(std::fabs(at_new-at) < 1e-5 and std::fabs(an_new-an) < 1e-5) {
+        if(std::fabs(at_new-at) < Real(1e-5) and std::fabs(an_new-an) < Real(1e-5)) {
             //printf("Converged at, an = %d %0.15g %0.15g %0.15g\n",i, at, an, psi);
             at = at_new;
             an = an_new;
@@ -317,7 +344,8 @@ void
 GeneralAD::source_terms_cellcentered (const Geometry& geom,
                                       const MultiFab& cons_in,
                                       const MultiFab& mf_SMark,
-                                      MultiFab& mf_vars_generalAD)
+                                      MultiFab& mf_vars_generalAD,
+                                      const MultiFab* z_phys_cc)
 {
 
     get_turb_loc(xloc, yloc);
@@ -339,7 +367,16 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
     Gpu::copy(Gpu::hostToDevice, xloc.begin(), xloc.end(), d_xloc.begin());
     Gpu::copy(Gpu::hostToDevice, yloc.begin(), yloc.end(), d_yloc.begin());
 
+    // Ground elevation under each turbine, which SMark's disk is centered hub_height above
+    // (#5181); zero when it was never set
+    Vector<Real> zloc_h(xloc.size(), zero);
+    if (m_zloc.size() == xloc.size()) { zloc_h = m_zloc; }
+    Gpu::DeviceVector<Real> d_zloc(zloc_h.size());
+    Gpu::copy(Gpu::hostToDevice, zloc_h.begin(), zloc_h.end(), d_zloc.begin());
+
       auto dx = geom.CellSizeArray();
+      // The kernel thickness takes dy in place of a dx over one cell
+      const Real dx_kernel = LengthScaleCellSize(geom)[0];
 
   // Domain valid box
       const amrex::Box& domain = geom.Domain();
@@ -354,7 +391,7 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
       // The order of variables are - Vabs dVabsdt, dudt, dvdt, dTKEdt
       mf_vars_generalAD.setVal(0.0);
 
-     long unsigned int nturbs = xloc.size();
+     long unsigned int nturbs = static_cast<long unsigned int>(xloc.size());
 
     // This is the angle phi in Fig. 10 in Mirocha et. al. 2014
     // set_turb_disk angle in ERF_InitWindFarm.cpp sets this phi as
@@ -369,10 +406,11 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
 
     Real* d_xloc_ptr = d_xloc.data();
     Real* d_yloc_ptr = d_yloc.data();
+    Real* d_zloc_ptr = d_zloc.data();
     Real* d_freestream_velocity_ptr = d_freestream_velocity.data();
     Real* d_disk_cell_count_ptr     = d_disk_cell_count.data();
 
-    int n_bld_sections = bld_rad_loc.size();
+    int n_bld_sections = static_cast<int>(bld_rad_loc.size());
 
     Gpu::DeviceVector<Real>    d_bld_rad_loc(n_bld_sections);
     Gpu::DeviceVector<Real>    d_bld_twist(n_bld_sections);
@@ -390,16 +428,34 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
     Vector<Gpu::DeviceVector<Real>> d_bld_airfoil_Cl(n_bld_sections);
     Vector<Gpu::DeviceVector<Real>> d_bld_airfoil_Cd(n_bld_sections);
 
-    int n_pts_airfoil = bld_airfoil_aoa[0].size();
+    Vector<int> h_n_pts_airfoil(n_bld_sections);
+    Gpu::DeviceVector<int> d_n_pts_airfoil(n_bld_sections);
 
-    for(int i=0;i<n_bld_sections;i++){
-        d_bld_airfoil_aoa[i].resize(n_pts_airfoil);
-        d_bld_airfoil_Cl[i].resize(n_pts_airfoil);
-        d_bld_airfoil_Cd[i].resize(n_pts_airfoil);
-        Gpu::copy(Gpu::hostToDevice, bld_airfoil_aoa[i].begin(), bld_airfoil_aoa[i].end(), d_bld_airfoil_aoa[i].begin());
-        Gpu::copy(Gpu::hostToDevice, bld_airfoil_Cl[i].begin(), bld_airfoil_Cl[i].end(), d_bld_airfoil_Cl[i].begin());
-        Gpu::copy(Gpu::hostToDevice, bld_airfoil_Cd[i].begin(), bld_airfoil_Cd[i].end(), d_bld_airfoil_Cd[i].begin());
+    for (int i = 0; i < n_bld_sections; ++i) {
+        h_n_pts_airfoil[i] = static_cast<int>(bld_airfoil_aoa[i].size());
+
+        d_bld_airfoil_aoa[i].resize(bld_airfoil_aoa[i].size());
+        d_bld_airfoil_Cl[i].resize(bld_airfoil_Cl[i].size());
+        d_bld_airfoil_Cd[i].resize(bld_airfoil_Cd[i].size());
+
+        Gpu::copy(Gpu::hostToDevice,
+                  bld_airfoil_aoa[i].begin(), bld_airfoil_aoa[i].end(),
+                  d_bld_airfoil_aoa[i].begin());
+
+        Gpu::copy(Gpu::hostToDevice,
+                  bld_airfoil_Cl[i].begin(), bld_airfoil_Cl[i].end(),
+                  d_bld_airfoil_Cl[i].begin());
+
+        Gpu::copy(Gpu::hostToDevice,
+                  bld_airfoil_Cd[i].begin(), bld_airfoil_Cd[i].end(),
+                  d_bld_airfoil_Cd[i].begin());
     }
+
+    Gpu::copy(Gpu::hostToDevice,
+              h_n_pts_airfoil.begin(), h_n_pts_airfoil.end(),
+              d_n_pts_airfoil.begin());
+
+    int* d_n_pts_airfoil_ptr = d_n_pts_airfoil.data();
 
     Vector<Real*> hp_bld_airfoil_aoa, hp_bld_airfoil_Cl, hp_bld_airfoil_Cd;
     for (auto & v :d_bld_airfoil_aoa) {
@@ -420,7 +476,7 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
     auto d_bld_airfoil_Cl_ptr  = Cl.data();
     auto d_bld_airfoil_Cd_ptr  = Cd.data();
 
-    int n_spec_extra = velocity.size();
+    int n_spec_extra = static_cast<int>(velocity.size());
 
     Gpu::DeviceVector<Real> d_velocity(n_spec_extra);
     Gpu::DeviceVector<Real> d_rotor_RPM(n_spec_extra);
@@ -439,6 +495,8 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
         const Box& gbx      = mfi.growntilebox(1);
         auto SMark_array    = mf_SMark.array(mfi);
         auto generalAD_array = mf_vars_generalAD.array(mfi);
+        // Physical cell-center heights, as fill_SMark_multifab marks the disk with (#5181)
+        const Array4<const Real> z_cc = (z_phys_cc) ? z_phys_cc->const_array(mfi) : Array4<const Real>{};
 
         ParallelFor(gbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             int ii = amrex::min(amrex::max(i, domlo_x), domhi_x);
@@ -447,7 +505,6 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
 
             Real x   = ProbLoArr[0] + (ii+myhalf)*dx[0];
             Real y   = ProbLoArr[1] + (jj+myhalf)*dx[1];
-            Real z   = ProbLoArr[2] + (kk+myhalf)*dx[2];
             // ?? Density needed here
 
             int check_int = 0;
@@ -456,17 +513,23 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
             std::array<Real,2> Fn_and_Ft;
 
             for(long unsigned int it=0;it<nturbs;it++) {
-                 Real avg_vel  = d_freestream_velocity_ptr[it]/(d_disk_cell_count_ptr[it] + 1e-10);
+                 Real avg_vel  = d_freestream_velocity_ptr[it]/(d_disk_cell_count_ptr[it] + Real(1e-10));
                  Real phi = d_turb_disk_angle;
 
                 // This if check makes sure it is a point on the actuator disk
                 if(SMark_array(ii,jj,kk,1) == static_cast<double>(it)) {
                     check_int++;
 
+                    // Height of the point above the hub: the hub is d_hub_height above the
+                    // ground under the turbine.  Without physical heights, uniform dz above
+                    // the domain bottom.
+                    Real dzh = (z_cc) ? z_cc(ii,jj,kk) - (d_hub_height + d_zloc_ptr[it])
+                                      : (kk - domlo_z + myhalf)*dx[2] - d_hub_height;
+
                     // Find radial distance of the point and the zeta angle
                     Real rad = std::pow( (x-d_xloc_ptr[it])*(x-d_xloc_ptr[it]) +
                                          (y-d_yloc_ptr[it])*(y-d_yloc_ptr[it]) +
-                                         (z-d_hub_height)*(z-d_hub_height), myhalf );
+                                         dzh*dzh, myhalf );
 
                     int index = find_rad_loc_index(rad, bld_rad_loc_ptr, n_bld_sections);
 
@@ -474,7 +537,7 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
                     // between the hub radius and the rotor radius.
                     // ?? hub radius needed here
                     if(rad >= two and rad <= d_rotor_rad) {
-                        //AMREX_ASSERT( (z-d_hub_height) <= rad );
+                        //AMREX_ASSERT( dzh <= rad );
                         // Consider the vector that joines the point and the turbine center.
                         // Dot it on to the vector that joins the turbine center and along
                         // the plane of the disk. See fig. 10 in Mirocha et. al. Real(2014.)
@@ -483,7 +546,7 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
                                         (y-d_yloc_ptr[it])*(-std::cos(phi));
 
 
-                        Real zeta = std::atan2(z-d_hub_height, vec_proj);
+                        Real zeta = std::atan2(dzh, vec_proj);
                         //printf("zeta val is %0.15g\n", zeta*Real(180.0)/PI);
                         Fn_and_Ft = compute_source_terms_Fn_Ft(rad, avg_vel,
                                                                bld_rad_loc_ptr,
@@ -493,7 +556,7 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
                                                                d_bld_airfoil_aoa_ptr[index],
                                                                d_bld_airfoil_Cl_ptr[index],
                                                                d_bld_airfoil_Cd_ptr[index],
-                                                               n_pts_airfoil,
+                                                               d_n_pts_airfoil_ptr[index],
                                                                d_velocity_ptr,
                                                                d_rotor_RPM_ptr,
                                                                d_blade_pitch_ptr,
@@ -509,9 +572,9 @@ GeneralAD::source_terms_cellcentered (const Geometry& geom,
 
                         //Real dn = (
 
-                        source_x = -Fx/(two*PI*rad*dx[0])*one/std::pow(two*PI,myhalf);
-                        source_y = -Fy/(two*PI*rad*dx[0])*one/std::pow(two*PI,myhalf);
-                        source_z = -Fz/(two*PI*rad*dx[0])*one/std::pow(two*PI,myhalf);
+                        source_x = -Fx/(two*PI*rad*dx_kernel)*one/std::pow(two*PI,myhalf);
+                        source_y = -Fy/(two*PI*rad*dx_kernel)*one/std::pow(two*PI,myhalf);
+                        source_z = -Fz/(two*PI*rad*dx_kernel)*one/std::pow(two*PI,myhalf);
 
 
                         //printf("Val source_x, is %0.15g, %0.15g, %0.15g %0.15g %0.15g %0.15g\n", rad, Fn, Ft, source_x, source_y, source_z);

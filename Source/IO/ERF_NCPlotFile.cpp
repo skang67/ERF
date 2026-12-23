@@ -1,3 +1,6 @@
+/**
+ * \file ERF_NCPlotFile.cpp
+ */
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -6,12 +9,15 @@
 #include <AMReX_Utility.H>
 #include <AMReX_MultiFab.H>
 
+#include "ERF_NumericalConstants.H"
+#include "ERF_DataStruct.H"
+#include "ERF_NCPlotFile.H"
 #include "ERF_NCInterface.H"
 
 using namespace amrex;
 
 void
-writeNCPlotFile (int lev, int which_subdomain, const std::string& dir,
+writeNCPlotFile (int lev, int file_number, const std::string& dir,
                  const Vector<const MultiFab*> &plotMF,
                  const Vector<std::string> &plot_var_names,
                  const Vector<int>& /*level_steps*/,
@@ -19,19 +25,18 @@ writeNCPlotFile (int lev, int which_subdomain, const std::string& dir,
                  Array<Real,AMREX_SPACEDIM> prob_hi,
                  Array<Real,AMREX_SPACEDIM> dx_in,
                  const Box& subdomain,
-                 const Real time, const Real start_bdy_time)
+                 const double& time,
+                 const double& start_bdy_time,
+                 const SolverChoice& solverChoice,
+                 const Vector<Real>& zlevels_stag,
+                 const NCProvenance& provenance)
 {
     //
-    // Set the full IO path for NetCDF output
+    // Set the full IO path for NetCDF output: <dir>_d<NN>.nc, with NN the file number the caller
+    //    gives (1 for level 0), unique across all the levels and regions written at this time
     //
     std::string FullPath = dir;
-    if (lev == 0) {
-        const std::string& extension = amrex::Concatenate("_d",lev+1,2);
-        FullPath += extension + ".nc";
-    } else {
-        const std::string& extension = amrex::Concatenate("_d",lev+1+which_subdomain,2);
-        FullPath += extension + ".nc";
-    }
+    FullPath += amrex::Concatenate("_d",file_number,2) + ".nc";
 
     Print() << "Writing level " << lev << " NetCDF plot file " << FullPath << std::endl;
 
@@ -69,6 +74,19 @@ writeNCPlotFile (int lev, int which_subdomain, const std::string& dir,
     const std::string ndim_name = "num_geo_dims";
 
     ncf.put_attr("title", "ERF NetCDF Plot data output");
+
+    // Provenance of the run that produced the data. Each is written only when
+    // the caller supplied it, so a build without Noah-MP omits that attribute
+    // and the PlotfileToNetCDF converter writes none of the three.
+    if (!provenance.erf_git_hash.empty()) {
+        ncf.put_attr("erf_git_hash", provenance.erf_git_hash);
+    }
+    if (!provenance.amrex_git_hash.empty()) {
+        ncf.put_attr("amrex_git_hash", provenance.amrex_git_hash);
+    }
+    if (!provenance.noahmp_git_hash.empty()) {
+        ncf.put_attr("noahmp_git_hash", provenance.noahmp_git_hash);
+    }
 
     ncf.def_dim(ndim_name, AMREX_SPACEDIM);
     ncf.def_dim(np_name  , num_pts);
@@ -169,38 +187,94 @@ writeNCPlotFile (int lev, int which_subdomain, const std::string& dir,
     // *******************************************************************************
     // NOTE: the (x,y,z) output here are for a mesh withOUT terrain-fitted coordinates
     // *******************************************************************************
-    for (int i = 0; i < ba.size(); ++i) {
-        auto bx = ba[i];
-        if (subdomain.contains(bx)) {
-            x_grid.clear(); y_grid.clear(); z_grid.clear();
-            for (auto k3 = 0; k3 < bx.length(2); ++k3) {
-                for (auto k2 = 0; k2 < bx.length(1); ++k2) {
-                    for (auto k1 = 0; k1 < bx.length(0); ++k1) {
-                        x_grid.push_back(prob_lo[0]+dx[0]*(static_cast<Real>(k1)+0.5));
-                        y_grid.push_back(prob_lo[1]+dx[1]*(static_cast<Real>(k2)+0.5));
-                        z_grid.push_back(prob_lo[2]+dx[2]*(static_cast<Real>(k3)+0.5));
-                     }
+    if (solverChoice.mesh_type == MeshType::ConstantDz) {
+        for (int i = 0; i < ba.size(); ++i) {
+            auto bx = ba[i];
+            if (subdomain.contains(bx)) {
+                // The loop indices below are box-local, so they must be offset by the
+                // low corner of the box to give the global location of each cell
+                const auto bx_lo = bx.smallEnd();
+                x_grid.clear(); y_grid.clear(); z_grid.clear();
+                for (auto k3 = 0; k3 < bx.length(2); ++k3) {
+                    for (auto k2 = 0; k2 < bx.length(1); ++k2) {
+                        for (auto k1 = 0; k1 < bx.length(0); ++k1) {
+                            x_grid.push_back(prob_lo[0]+dx[0]*(static_cast<Real>(bx_lo[0]+k1)+myhalf));
+                            y_grid.push_back(prob_lo[1]+dx[1]*(static_cast<Real>(bx_lo[1]+k2)+myhalf));
+                            z_grid.push_back(prob_lo[2]+dx[2]*(static_cast<Real>(bx_lo[2]+k3)+myhalf));
+                         }
+                    }
                 }
-            }
 
-            goffset += glen;
-            glen = bx.numPts();
+                goffset += glen;
+                glen = bx.numPts();
 
-            auto nc_x_grid = ncf.var("x_grid");
-            auto nc_y_grid = ncf.var("y_grid");
-            auto nc_z_grid = ncf.var("z_grid");
+                auto nc_x_grid = ncf.var("x_grid");
+                auto nc_y_grid = ncf.var("y_grid");
+                auto nc_z_grid = ncf.var("z_grid");
 
-            nc_x_grid.par_access(NC_COLLECTIVE);
-            nc_y_grid.par_access(NC_COLLECTIVE);
-            nc_z_grid.par_access(NC_COLLECTIVE);
+                nc_x_grid.par_access(NC_COLLECTIVE);
+                nc_y_grid.par_access(NC_COLLECTIVE);
+                nc_z_grid.par_access(NC_COLLECTIVE);
 
-            nc_x_grid.put(x_grid.data(), {goffset}, {glen});
-            nc_y_grid.put(y_grid.data(), {goffset}, {glen});
-            nc_z_grid.put(z_grid.data(), {goffset}, {glen});
+                nc_x_grid.put(x_grid.data(), {goffset}, {glen});
+                nc_y_grid.put(y_grid.data(), {goffset}, {glen});
+                nc_z_grid.put(z_grid.data(), {goffset}, {glen});
+           }
+       }
+   }
+   else if (solverChoice.mesh_type == MeshType::StretchedDz)
+   {
+        for (int i = 0; i < ba.size(); ++i) {
+            auto bx = ba[i];
+            if (subdomain.contains(bx)) {
+                // The loop indices below are box-local, so they must be offset by the
+                // low corner of the box to give the global location of each cell;
+                // zlevels_stag is indexed globally as well
+                const auto bx_lo = bx.smallEnd();
+                x_grid.clear(); y_grid.clear(); z_grid.clear();
+                for (auto k3 = 0; k3 < bx.length(2); ++k3) {
+                    for (auto k2 = 0; k2 < bx.length(1); ++k2) {
+                        for (auto k1 = 0; k1 < bx.length(0); ++k1) {
+                            x_grid.push_back(prob_lo[0]+dx[0]*(static_cast<Real>(bx_lo[0]+k1)+myhalf));
+                            y_grid.push_back(prob_lo[1]+dx[1]*(static_cast<Real>(bx_lo[1]+k2)+myhalf));
+                            z_grid.push_back(myhalf * (zlevels_stag[bx_lo[2]+k3] + zlevels_stag[bx_lo[2]+k3+1]));
+                         }
+                    }
+                }
+
+                goffset += glen;
+                glen = bx.numPts();
+
+                auto nc_x_grid = ncf.var("x_grid");
+                auto nc_y_grid = ncf.var("y_grid");
+                auto nc_z_grid = ncf.var("z_grid");
+
+                nc_x_grid.par_access(NC_COLLECTIVE);
+                nc_y_grid.par_access(NC_COLLECTIVE);
+                nc_z_grid.par_access(NC_COLLECTIVE);
+
+                nc_x_grid.put(x_grid.data(), {goffset}, {glen});
+                nc_y_grid.put(y_grid.data(), {goffset}, {glen});
+                nc_z_grid.put(z_grid.data(), {goffset}, {glen});
+           }
        }
    }
 
    const int ncomp = plotMF[lev]->nComp();
+
+   // *******************************************************************************
+   // The data below is written from inside an MFIter loop, so each rank makes one
+   // put call per box that it owns.  Ranks can own different numbers of boxes when
+   // the domain does not decompose evenly, so the sequence of put calls does not
+   // match across ranks -- we must therefore use independent rather than collective
+   // access, otherwise the write hangs waiting for ranks that have no box left.
+   //
+   // Note also that the access mode is a property of the variable, so it only needs
+   // to be set once per variable rather than once per box per component.
+   // *******************************************************************************
+   for (int k(0); k < ncomp; ++k) {
+       ncf.var(plot_var_names[k]).par_access(NC_INDEPENDENT);
+   }
 
    for (MFIter mfi(*plotMF[lev]); mfi.isValid(); ++mfi)
    {
@@ -227,7 +301,6 @@ writeNCPlotFile (int lev, int which_subdomain, const std::string& dir,
                Gpu::streamSynchronize();
 
                auto nc_plot_var = ncf.var(plot_var_names[k]);
-               nc_plot_var.par_access(NC_COLLECTIVE);
                nc_plot_var.put(tmp.dataPtr(), {local_start_z,local_start_y,local_start_x},
                                               {local_nz, local_ny, local_nx});
            }

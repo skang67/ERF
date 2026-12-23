@@ -195,54 +195,51 @@ if(ERF_ENABLE_CUDA)
         message(DEBUG "CMAKE_CUDA_FLAGS: ${CMAKE_CUDA_FLAGS}")
     endif()
     
-    # Detect AMReX CUDA architecture
+    # Detect CUDA architecture. The result goes into the standard
+    # CMAKE_CUDA_ARCHITECTURES cache variable (AMReX deprecated AMReX_CUDA_ARCH
+    # for CMake builds). This must happen before enable_language(CUDA).
     message(DEBUG "Detecting CUDA architecture")
-    
-    if(AMReX_CUDA_ARCH)
-        message(VERBOSE "AMReX_CUDA_ARCH: ${AMReX_CUDA_ARCH} (user specified)")
-        
-    elseif(DEFINED ENV{AMREX_CUDA_ARCH})
-        set(AMReX_CUDA_ARCH "$ENV{AMREX_CUDA_ARCH}" CACHE STRING "CUDA arch from AMREX_CUDA_ARCH")
-        message(VERBOSE "AMReX_CUDA_ARCH: $ENV{AMREX_CUDA_ARCH} (from environment)")
-        
-    elseif(DEFINED ENV{CMAKE_CUDA_ARCH})
-        set(ENV_CUDA_ARCH "$ENV{CMAKE_CUDA_ARCH}")
-        message(DEBUG "Found CMAKE_CUDA_ARCH: ${ENV_CUDA_ARCH}")
-        
-        # Convert to AMReX format
-        if(ENV_CUDA_ARCH MATCHES "^[0-9][0-9]$")
-            string(SUBSTRING "${ENV_CUDA_ARCH}" 0 1 MAJOR)
-            string(SUBSTRING "${ENV_CUDA_ARCH}" 1 1 MINOR)
-            set(DETECTED_CUDA_ARCH "${MAJOR}.${MINOR}")
-            message(TRACE "Converted ${ENV_CUDA_ARCH} -> ${DETECTED_CUDA_ARCH}")
-        else()
-            set(DETECTED_CUDA_ARCH "${ENV_CUDA_ARCH}")
-        endif()
-        
-        set(AMReX_CUDA_ARCH "${DETECTED_CUDA_ARCH}" CACHE STRING "CUDA arch from CMAKE_CUDA_ARCH")
-        message(VERBOSE "AMReX_CUDA_ARCH: ${DETECTED_CUDA_ARCH} (from CMAKE_CUDA_ARCH)")
-        
-    elseif(DEFINED ENV{CRAY_ACCEL_TARGET})
-        set(CRAY_ACCEL_TARGET "$ENV{CRAY_ACCEL_TARGET}")
-        message(VERBOSE "CRAY_ACCEL_TARGET: ${CRAY_ACCEL_TARGET}")
-        
-        if(CRAY_ACCEL_TARGET STREQUAL "nvidia70")
-            set(AMReX_CUDA_ARCH "7.0" CACHE STRING "CUDA arch from CRAY_ACCEL_TARGET")
-            message(VERBOSE "AMReX_CUDA_ARCH: 7.0 (Tesla V100)")
-        elseif(CRAY_ACCEL_TARGET STREQUAL "nvidia80")
-            set(AMReX_CUDA_ARCH "8.0" CACHE STRING "CUDA arch from CRAY_ACCEL_TARGET")
-            message(VERBOSE "AMReX_CUDA_ARCH: 8.0 (A100)")
-        elseif(CRAY_ACCEL_TARGET STREQUAL "nvidia90")
-            set(AMReX_CUDA_ARCH "9.0" CACHE STRING "CUDA arch from CRAY_ACCEL_TARGET")
-            message(VERBOSE "AMReX_CUDA_ARCH: 9.0 (H100)")
-        else()
-            message(WARNING "Unknown CRAY_ACCEL_TARGET: ${CRAY_ACCEL_TARGET}")
-        endif()
+
+    if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+        message(VERBOSE "CMAKE_CUDA_ARCHITECTURES: ${CMAKE_CUDA_ARCHITECTURES} (user specified)")
+
+    elseif(DEFINED AMReX_CUDA_ARCH OR DEFINED ENV{AMREX_CUDA_ARCH} OR DEFINED ENV{CUDAARCHS})
+        # Explicit user choice; AMReX resolves these itself
+        message(VERBOSE "CUDA architecture given by AMReX_CUDA_ARCH, AMREX_CUDA_ARCH or CUDAARCHS")
+
     else()
-        message(WARNING "AMReX_CUDA_ARCH not detected")
-        message(STATUS "  For Perlmutter: module load gpu")
-        message(STATUS "  Or: export CMAKE_CUDA_ARCH=80")
-        message(STATUS "  Or: -DAMReX_CUDA_ARCH=8.0")
+        set(DETECTED_CUDA_ARCH "")
+        if(DEFINED ENV{CMAKE_CUDA_ARCH})
+            # Accept both "80" and "8.0"
+            string(REPLACE "." "" DETECTED_CUDA_ARCH "$ENV{CMAKE_CUDA_ARCH}")
+            message(VERBOSE "CUDA architecture ${DETECTED_CUDA_ARCH} (from CMAKE_CUDA_ARCH)")
+
+        elseif(DEFINED ENV{CRAY_ACCEL_TARGET})
+            set(CRAY_ACCEL_TARGET "$ENV{CRAY_ACCEL_TARGET}")
+            message(VERBOSE "CRAY_ACCEL_TARGET: ${CRAY_ACCEL_TARGET}")
+
+            if(CRAY_ACCEL_TARGET STREQUAL "nvidia70")
+                set(DETECTED_CUDA_ARCH "70")
+                message(VERBOSE "CUDA architecture 70 (Tesla V100)")
+            elseif(CRAY_ACCEL_TARGET STREQUAL "nvidia80")
+                set(DETECTED_CUDA_ARCH "80")
+                message(VERBOSE "CUDA architecture 80 (A100)")
+            elseif(CRAY_ACCEL_TARGET STREQUAL "nvidia90")
+                set(DETECTED_CUDA_ARCH "90")
+                message(VERBOSE "CUDA architecture 90 (H100)")
+            else()
+                message(WARNING "Unknown CRAY_ACCEL_TARGET: ${CRAY_ACCEL_TARGET}")
+            endif()
+        endif()
+
+        if(DETECTED_CUDA_ARCH)
+            set(CMAKE_CUDA_ARCHITECTURES "${DETECTED_CUDA_ARCH}" CACHE STRING
+                "CUDA architectures (auto-detected by ERF)")
+        else()
+            message(WARNING "CUDA architecture not detected; AMReX will default to 'native'")
+            message(STATUS "  For Perlmutter: module load gpu")
+            message(STATUS "  Or: -DCMAKE_CUDA_ARCHITECTURES=80")
+        endif()
     endif()
 endif()
 
@@ -281,9 +278,9 @@ if(AMReX_GPU_BACKEND MATCHES "HIP" OR ERF_ENABLE_HIP)
     endif()
 endif()
 
-# Kokkos Architecture Detection (for EKAT physics)
-if(ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P3)
-    message(VERBOSE "EKAT-based physics enabled, checking Kokkos architecture")
+# Kokkos Architecture Detection (for RRTMGP)
+if(ERF_ENABLE_RRTMGP)
+    message(VERBOSE "RRTMGP enabled, checking Kokkos architecture")
     
     set(KOKKOS_ARCH_SET FALSE)
     
@@ -457,31 +454,6 @@ else()
     message(DEBUG "FFTW not enabled")
 endif()
 
-# E3SM Cloned Check
-if(ERF_ENABLE_SHOC OR ERF_ENABLE_P3)
-    message(VERBOSE "Checking EAMxx files from E3SM")
-
-    set(E3SM_EXPECTED_PATH "${CMAKE_SOURCE_DIR}/external/E3SM")
-
-    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/external/E3SM/components/eamxx/src/physics")
-        message(FATAL_ERROR
-            "E3SM provides eamxx required for SHOC/P3 but not found.\n"
-            "\n"
-            "This requires specific EAMxx physics source files from E3SM at commit 2eb52d9.\n"
-            "\n"
-            "Option 1 - Use provided script (recommended):\n"
-            "  ${CMAKE_SOURCE_DIR}/Build/eamxx_clone.sh\n"
-            "\n"
-            "Option 2 - Symlink existing E3SM (not tested, must be at commit 2eb52d9b3d):\n"
-            "  ln -s /path/to/your/E3SM ${CMAKE_SOURCE_DIR}/external/E3SM\n"
-            "\n"
-            "Or disable features:\n"
-            "  cmake -DERF_ENABLE_SHOC=OFF -DERF_ENABLE_P3=OFF ..\n")
-    endif()
-else()
-    message(DEBUG "EKAT physics not enabled, skipping E3SM check")
-endif()
-
 # Environment summary (DEBUG level)
 message(DEBUG "Key environment variables:")
 message(DEBUG "  CRAYPE_VERSION: $ENV{CRAYPE_VERSION}")
@@ -493,11 +465,11 @@ message(DEBUG "  FFTW_DIR: $ENV{FFTW_DIR}")
 message(DEBUG "  MPICH_GPU_SUPPORT_ENABLED: $ENV{MPICH_GPU_SUPPORT_ENABLED}")
 
 # ==============================================================================
-# Fix 1: CUDA + EKAT -> nvcc_wrapper complications
+# Fix 1: CUDA + Kokkos -> nvcc_wrapper complications
 # ==============================================================================
 
-if(ERF_ENABLE_CUDA AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P3))
-    message(STATUS "Applying Fix 1: CUDA+EKAT nvcc_wrapper")
+if(ERF_ENABLE_CUDA AND ERF_ENABLE_RRTMGP)
+    message(STATUS "Applying Fix 1: CUDA+Kokkos nvcc_wrapper")
 
     message(DEBUG "Problem: nvcc_wrapper doesn't inherit Cray include paths")
     message(DEBUG "Solution: Add flags from CC --cray-print-opts=cflags")
@@ -524,17 +496,17 @@ if(ERF_ENABLE_CUDA AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P3))
         message(STATUS "  Try: -DCMAKE_CUDA_FLAGS=\"\$(CC --cray-print-opts=cflags)\"")
     endif()
 else()
-    message(DEBUG "Fix 1 not needed (CUDA+EKAT not both enabled)")
+    message(DEBUG "Fix 1 not needed (CUDA+Kokkos not both enabled)")
 endif()
 
 # ==============================================================================
-# Fix 2: FCOMPARE + Cray + EKAT/Kokkos -> mpi_gnu_123 not found
+# Fix 2: FCOMPARE + Cray + Kokkos -> mpi_gnu_123 not found
 # ==============================================================================
 
-if(ERF_ENABLE_FCOMPARE AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P3))
-    message(STATUS "Applying Fix 2: fcompare linker with EKAT")
+if(ERF_ENABLE_FCOMPARE AND ERF_ENABLE_RRTMGP)
+    message(STATUS "Applying Fix 2: fcompare linker with Kokkos")
 
-    message(DEBUG "Problem: --as-needed drops required MPI libs when EKAT is enabled")
+    message(DEBUG "Problem: --as-needed drops required MPI libs when Kokkos is enabled")
     message(DEBUG "Solution: Clean Cray libs and add --no-as-needed")
 
     # Query CXX compiler for libs
@@ -564,7 +536,7 @@ if(ERF_ENABLE_FCOMPARE AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P
 
                 if(OTHER_RESULT EQUAL 0 AND NOT "${OTHER_LIBS}" STREQUAL "${CRAY_LIBS_RAW}")
                     message(STATUS "${COMPILER_NAME} compiler libs differ from CXX (using CXX libs only)")
-            	    message(VERBOSE "${COMPILER_NAME} compiler returns different libs than CXX:\n  CXX: ${CRAY_LIBS_RAW}\n  ${COMPILER_NAME}: ${OTHER_LIBS}\n  Using only CXX libs - build may fail if language-specific libs needed")
+                    message(VERBOSE "${COMPILER_NAME} compiler returns different libs than CXX:\n  CXX: ${CRAY_LIBS_RAW}\n  ${COMPILER_NAME}: ${OTHER_LIBS}\n  Using only CXX libs - build may fail if language-specific libs needed")
                 endif()
             endif()
         endforeach()
@@ -574,13 +546,13 @@ if(ERF_ENABLE_FCOMPARE AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P
         string(REGEX REPLACE ",--no-as-needed" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
         string(REGEX REPLACE ",-l" " -l" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
 
-	# Strip GPU-related flags that Kokkos/AMReX already handle
-	string(REGEX REPLACE "--offload-arch=[^ ]* *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
-	string(REGEX REPLACE "--hip-link *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
-	string(REGEX REPLACE "-fgpu-rdc *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
-	string(REGEX REPLACE "-xhip *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
+        # Strip GPU-related flags that Kokkos/AMReX already handle
+        string(REGEX REPLACE "--offload-arch=[^ ]* *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
+        string(REGEX REPLACE "--hip-link *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
+        string(REGEX REPLACE "-fgpu-rdc *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
+        string(REGEX REPLACE "-xhip *" "" CRAY_LIBS_CLEAN "${CRAY_LIBS_CLEAN}")
 
-	message(VERBOSE "Adding: -Wl,--no-as-needed + cleaned libs")
+        message(VERBOSE "Adding: -Wl,--no-as-needed + cleaned libs")
         message(DEBUG "Cleaned libs: ${CRAY_LIBS_CLEAN}")
 
         # Check if Fix 2 already applied
@@ -596,7 +568,7 @@ if(ERF_ENABLE_FCOMPARE AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P
         message(STATUS "  Fcompare may fail to link")
     endif()
 else()
-    message(DEBUG "Fix 2 not needed (fcompare disabled or EKAT not enabled)")
+    message(DEBUG "Fix 2 not needed (fcompare disabled or Kokkos not enabled)")
 endif()
 
 # ==============================================================================
@@ -891,13 +863,13 @@ set(FIX4_ACTIVE OFF)
 set(FIX56_ACTIVE OFF)
 set(FIX7_ACTIVE OFF)
 
-# Fix 1: CUDA + EKAT
-if(ERF_ENABLE_CUDA AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P3) AND CRAY_CUDA_FLAGS)
+# Fix 1: CUDA + Kokkos
+if(ERF_ENABLE_CUDA AND ERF_ENABLE_RRTMGP AND CRAY_CUDA_FLAGS)
     set(FIX1_ACTIVE ON)
 endif()
 
-# Fix 2: fcompare + EKAT
-if(ERF_ENABLE_FCOMPARE AND (ERF_ENABLE_RRTMGP OR ERF_ENABLE_SHOC OR ERF_ENABLE_P3) AND CRAY_LIBS_CLEAN)
+# Fix 2: fcompare + Kokkos
+if(ERF_ENABLE_FCOMPARE AND ERF_ENABLE_RRTMGP AND CRAY_LIBS_CLEAN)
     set(FIX2_ACTIVE ON)
 endif()
 
@@ -927,10 +899,10 @@ endif()
 # Show summary at VERBOSE level
 message(VERBOSE "Applied fixes:")
 if(FIX1_ACTIVE)
-    message(VERBOSE "  Fix 1 (CUDA+EKAT): ACTIVE")
+    message(VERBOSE "  Fix 1 (CUDA+Kokkos): ACTIVE")
 endif()
 if(FIX2_ACTIVE)
-    message(VERBOSE "  Fix 2 (fcompare+EKAT): ACTIVE")
+    message(VERBOSE "  Fix 2 (fcompare+Kokkos): ACTIVE")
 endif()
 if(FIX3_ACTIVE)
     message(VERBOSE "  Fix 3 (CUDA math): ACTIVE")
@@ -950,13 +922,13 @@ message(DEBUG "Command-line equivalents for active fixes:")
 message(DEBUG "=====================================================================")
 
 if(FIX1_ACTIVE)
-    message(DEBUG "Fix 1 (CUDA+EKAT):")
+    message(DEBUG "Fix 1 (CUDA+Kokkos):")
     message(DEBUG "  -DCMAKE_CUDA_FLAGS=\"\$(CC --cray-print-opts=cflags)\"")
     message(DEBUG "")
 endif()
 
 if(FIX2_ACTIVE)
-    message(DEBUG "Fix 2 (fcompare+EKAT):")
+    message(DEBUG "Fix 2 (fcompare+Kokkos):")
     message(DEBUG "  CRAY_LIBS=\"\$(CC --cray-print-opts=libs | sed 's/-Wl,--as-needed,//g; s/,--no-as-needed//g; s/,-l/ -l/g')\"")
     message(DEBUG "  -DCMAKE_EXE_LINKER_FLAGS=\"-Wl,--no-as-needed \$CRAY_LIBS\"")
     message(DEBUG "")
@@ -1027,7 +999,7 @@ endif()
 # Generate Concise Config File
 # ==============================================================================
 
-set(CRAY_CONFIG_FILE "${CMAKE_BINARY_DIR}/cray_detected_config.cmake")
+set(CRAY_CONFIG_FILE "${PROJECT_BINARY_DIR}/cray_detected_config.cmake")
 
 file(WRITE ${CRAY_CONFIG_FILE}
 "# ==============================================================================
@@ -1041,10 +1013,10 @@ file(WRITE ${CRAY_CONFIG_FILE}
 # To use this config manually:
 #
 #   From build directory:
-#     cmake -C ${CRAY_CONFIG_FILE} ${CMAKE_SOURCE_DIR}
+#     cmake -C ${CRAY_CONFIG_FILE} ${PROJECT_SOURCE_DIR}
 #
 #   From source directory:
-#     cmake -C ${CRAY_CONFIG_FILE} -B ${CMAKE_BINARY_DIR}
+#     cmake -C ${CRAY_CONFIG_FILE} -B ${PROJECT_BINARY_DIR}
 #
 # ==============================================================================
 
@@ -1067,10 +1039,10 @@ set(CMAKE_CXX_COMPILER_VERSION \"${CMAKE_CXX_COMPILER_VERSION}\" CACHE STRING \"
 ")
 
 # GPU architectures
-if(ERF_ENABLE_CUDA AND AMReX_CUDA_ARCH)
+if(ERF_ENABLE_CUDA AND CMAKE_CUDA_ARCHITECTURES)
     file(APPEND ${CRAY_CONFIG_FILE} "
 # CUDA Configuration
-set(AMReX_CUDA_ARCH \"${AMReX_CUDA_ARCH}\" CACHE STRING \"Auto-detected\")
+set(CMAKE_CUDA_ARCHITECTURES \"${CMAKE_CUDA_ARCHITECTURES}\" CACHE STRING \"Auto-detected\")
 ")
 endif()
 
@@ -1099,14 +1071,14 @@ file(APPEND ${CRAY_CONFIG_FILE} "
 
 if(FIX1_ACTIVE)
     file(APPEND ${CRAY_CONFIG_FILE} "
-# Fix 1: CUDA+EKAT nvcc_wrapper flags
+# Fix 1: CUDA+Kokkos nvcc_wrapper flags
 set(CMAKE_CUDA_FLAGS \"${CMAKE_CUDA_FLAGS}\" CACHE STRING \"\")
 ")
 endif()
 
 if(FIX2_ACTIVE)
     file(APPEND ${CRAY_CONFIG_FILE} "
-# Fix 2: fcompare+EKAT linker flags
+# Fix 2: fcompare+Kokkos linker flags
 set(CMAKE_EXE_LINKER_FLAGS \"${CMAKE_EXE_LINKER_FLAGS}\" CACHE STRING \"\")
 ")
 endif()
@@ -1158,7 +1130,7 @@ add_custom_target(show-cray-config
     COMMAND ${CMAKE_COMMAND} -E cat ${CRAY_CONFIG_FILE}
     COMMAND ${CMAKE_COMMAND} -E echo ""
     COMMAND ${CMAKE_COMMAND} -E echo "To use this config manually:"
-    COMMAND ${CMAKE_COMMAND} -E echo "  cmake -C ${CRAY_CONFIG_FILE} ${CMAKE_SOURCE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E echo "  cmake -C ${CRAY_CONFIG_FILE} ${PROJECT_SOURCE_DIR}"
     COMMAND ${CMAKE_COMMAND} -E echo "==================================================================="
     DEPENDS ${CRAY_CONFIG_FILE}
     COMMENT "Showing Cray configuration from ${CRAY_CONFIG_FILE}"

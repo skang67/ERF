@@ -20,19 +20,16 @@ zlo.type = "SlipWall"
 zhi.type = "SlipWall"
 
 # TIME STEP CONTROL
-erf.substepping_type = None
+erf.timestepping_type = RK3_NoSubstepping
 erf.fixed_dt         = 0.0005
 
 # OPTIONAL INCOMPRESSIBLE/ANELASTIC ALTERNATIVE
-erf.anelastic = 0
+erf.compressibility_type = FullyCompressible
 
 # DIAGNOSTICS & VERBOSITY
 erf.sum_interval    = 1       # timesteps between computing mass
 erf.v               = 1       # verbosity in ERF.cpp
 amr.v               = 1       # verbosity in Amr.cpp
-
-# REFINEMENT / REGRIDDING
-amr.max_level       = 0       # maximum level number allowed
 
 # CHECKPOINT FILES
 erf.check_file      = chk        # root name of checkpoint file
@@ -44,8 +41,6 @@ erf.plot_int_1      = 10         # number of timesteps between plotfiles
 erf.plot_vars_1     = density x_velocity y_velocity z_velocity pressure theta temp
 
 # SOLVER CHOICE
-erf.alpha_T = 0.0
-erf.alpha_C = 0.0
 erf.use_gravity = false
 
 erf.les_type         = "None"
@@ -63,11 +58,11 @@ prob.sigma = 1.0  # Gaussian standard deviation [-]
 #
 # SET max_level to greater than 0 for refinement 
 #
+amr.max_level     = 0       # maximum level number allowed
 erf.coupling_type = TwoWay
 erf.regrid_int    = 2
 
 amr.ref_ratio_vect = 2 2 1 2 2 1
-amr.max_level       = 0       # maximum level number allowed
 
 # USE THESE FOR STATIC REFINEMENT
 #erf.refinement_indicators = box1

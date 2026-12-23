@@ -1,19 +1,91 @@
+/**
+ * \file ERF_MetgridUtils.H
+ */
 #ifndef ERF_METGRIDUTIL_H_
 #define ERF_METGRIDUTIL_H_
 
+#include <AMReX_Math.H>
+
+#include <cmath>
+#include "ERF_Constants.H"
+#include <limits>
+
 #include <ERF.H>
 #include <ERF_EOS.H>
+#include <ERF_SurfaceTemperature.H>
 #include <ERF_Utils.H>
 #include <ERF_ProbCommon.H>
 #include <ERF_HSEUtils.H>
+#include <ERF_BaseStateParams.H>
 
+/**
+ * The most levels a column can hold in interpolate_column_metgrid, which keeps the met_em
+ * column and the ERF column in fixed-size arrays of this length.  read_from_metgrid and
+ * init_from_metgrid check the met_em level count and nz against it, in every build.
+ */
+constexpr int METGRID_MAX_LEVELS = 256;
+
+/**
+ * Return the physical surface pressure used by the Metgrid initialization.
+ *
+ * A debug pressure deliberately overrides file data.  Otherwise a PSFC value
+ * from the current forcing file is preferred; when PSFC is absent, invert the
+ * standard-atmosphere temperature profile at the physical terrain height.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+bool
+metgrid_surface_pressure (const bool debug_psfc,
+                          const int flag_psfc,
+                          const amrex::Real file_psfc,
+                          const amrex::Real z_sfc,
+                          const amrex::Real P00,
+                          const amrex::Real T00,
+                          const amrex::Real TLP,
+                          amrex::Real& pressure)
+{
+    pressure = std::numeric_limits<amrex::Real>::quiet_NaN();
+    if (debug_psfc) {
+        pressure = amrex::Real(100000.0);
+        return true;
+    }
+    if (flag_psfc == 1) {
+        if (!amrex::Math::isfinite(file_psfc) || file_psfc <= amrex::Real(0.0)) {
+            return false;
+        }
+        pressure = file_psfc;
+        return true;
+    }
+
+    if (!amrex::Math::isfinite(z_sfc) || !amrex::Math::isfinite(P00) || P00 <= amrex::Real(0.0) ||
+        !amrex::Math::isfinite(T00) || T00 <= amrex::Real(0.0) ||
+        !amrex::Math::isfinite(TLP) || TLP <= amrex::Real(0.0)) {
+        return false;
+    }
+    const amrex::Real ToA = T00 / TLP;
+    const amrex::Real radicand =
+        ToA*ToA - amrex::Real(2.0) * CONST_GRAV * z_sfc / (TLP * R_d);
+    if (!amrex::Math::isfinite(radicand) || radicand < amrex::Real(0.0)) {
+        return false;
+    }
+    const amrex::Real exponent = -ToA + std::sqrt(radicand);
+    const amrex::Real result = P00 * std::exp(exponent);
+    if (!amrex::Math::isfinite(result) || result <= amrex::Real(0.0)) {
+        return false;
+    }
+    pressure = result;
+    return true;
+}
+
+/**
+ * Read metgrid NetCDF data and populate ERF initialization FABs.
+ */
 void
 read_from_metgrid (int lev,
                    int itime,
                    const amrex::Box& domain,
                    const std::string& fname,
                    std::string& NC_dateTime,
-                   amrex::Real& NC_epochTime,
+                   double& NC_epochTime,
                    int& flag_psfc,
                    int& flag_msf,
                    int& flag_sst,
@@ -41,10 +113,18 @@ read_from_metgrid (int lev,
                    amrex::IArrayBox& NC_lmask_iab,
                    amrex::Geometry& geom);
 
+/**
+ * Initialize nodal terrain heights from metgrid surface-height data.
+ */
 void
-init_terrain_from_metgrid (amrex::FArrayBox& z_phys_nd_fab,
+init_terrain_from_metgrid (NodalTerrainReconstruction terrain_reconstruction,
+                           amrex::Geometry& geom,
+                           amrex::MultiFab* z_phys_nd,
                            amrex::FArrayBox& NC_hgt_fab);
 
+/**
+ * Initialize ERF state, velocity, and boundary data from metgrid fields.
+ */
 void
 init_state_from_metgrid (const int lev,
                          const int itime,
@@ -64,6 +144,7 @@ init_state_from_metgrid (const int lev,
                          amrex::Box& tbxc,
                          amrex::Box& tbxu,
                          amrex::Box& tbxv,
+                         amrex::Box& tbxw,
                          amrex::FArrayBox& state_fab,
                          amrex::FArrayBox& x_vel_fab,
                          amrex::FArrayBox& y_vel_fab,
@@ -85,6 +166,9 @@ init_state_from_metgrid (const int lev,
                          const amrex::Array4<const int>& mask_u_arr,
                          const amrex::Array4<const int>& mask_v_arr);
 
+/**
+ * Initialize map-scale factors from metgrid fields or defaults.
+ */
 void
 init_msfs_from_metgrid (const bool metgrid_debug_msf,
                         amrex::FArrayBox& msfu_fab,
@@ -95,21 +179,33 @@ init_msfs_from_metgrid (const bool metgrid_debug_msf,
                         amrex::FArrayBox& NC_MSFV_fab,
                         amrex::FArrayBox& NC_MSFM_fab);
 
+
+/**
+ * Initialize hydrostatic base-state quantities from metgrid data.
+ */
 void
 init_base_state_from_metgrid (const bool use_moisture,
                               const bool metgrid_debug_psfc,
                               const amrex::Real l_rdOcp,
+                              const amrex::Box& domain,
                               const amrex::Box& valid_bx,
                               const int& flag_psfc,
-                              amrex::FArrayBox& state,
+                              amrex::FArrayBox& state_fab,
                               amrex::FArrayBox& r_hse_fab,
                               amrex::FArrayBox& p_hse_fab,
                               amrex::FArrayBox& pi_hse_fab,
                               amrex::FArrayBox& th_hse_fab,
                               amrex::FArrayBox& qv_hse_fab,
+                              amrex::FArrayBox& z_phys_nd_fab,
                               amrex::FArrayBox& z_phys_cc_fab,
-                              const amrex::FArrayBox& NC_psfc_fab);
+                              const amrex::FArrayBox& NC_psfc_fab,
+                              const amrex::FArrayBox& NC_hgt_fab,
+                              int* base_state_column_failed,
+                              const BaseStateParams& bsp);
 
+/**
+ * Interpolate a value with a Lagrange polynomial stencil.
+ */
 AMREX_FORCE_INLINE
 AMREX_GPU_DEVICE
 void
@@ -140,13 +236,20 @@ lagrange_interp (const int& order,
     new_y = Px;
 }
 
+/**
+ * Prepare interpolation stencils and apply Lagrange interpolation or extrapolation.
+ *
+ * Both orig_npts and new_npts are point counts, not last indices; valid indices
+ * into the orig_* arrays are 0 through orig_npts-1, and into the new_* arrays
+ * are 0 through new_npts-1.
+ */
 AMREX_FORCE_INLINE
 AMREX_GPU_DEVICE
 void
 lagrange_setup (char var_type,
                 const bool& exp_interp,
-                const int& orig_n,
-                const int& new_n,
+                const int& orig_npts,
+                const int& new_npts,
                 const int& order,
                 const int& i,
                 const int& j,
@@ -167,7 +270,7 @@ lagrange_setup (char var_type,
     bool debug = false;
 #endif
 
-    for (int new_k=0; new_k < new_n; new_k++) {
+    for (int new_k=0; new_k < new_npts; new_k++) {
 #ifndef AMREX_USE_GPU
         if (debug) amrex::Print() << "new_k=" << new_k;
 #endif
@@ -175,7 +278,7 @@ lagrange_setup (char var_type,
         // If interpolating, find bounding x values and store the indices.
         bool extrapolating = true;
         int kl, kr;
-        for (int ko=0; ko < orig_n-1; ko++) {
+        for (int ko=0; ko < orig_npts-1; ko++) {
             amrex::Real a = new_x_z[new_k]-orig_x_z[ko];
             amrex::Real b = new_x_z[new_k]-orig_x_z[ko+1];
             if (a*b <= zero) {
@@ -192,11 +295,11 @@ lagrange_setup (char var_type,
                 // Comparable to the WRF default, t_extrap_type=two
                 amrex::Real depth_of_extrap_in_p = new_x_p[new_k]-orig_x_p[0];
                 amrex::Real avg_of_extrap_p = myhalf*(new_x_p[new_k]+orig_x_p[0]);
-                amrex::Real temp_extrap_starting_point = orig_y[0]*std::pow(orig_x_p[0]/amrex::Real(100000.0), R_d/Cp_d);
+                amrex::Real temp_extrap_starting_point = orig_y[0]*std::pow(orig_x_p[0]/amrex::Real(100000.0), RdoCp);
                 amrex::Real dZdP = CRC_const1*CRC_const2*std::pow(avg_of_extrap_p/amrex::Real(100.0), CRC_const2-one);
                 amrex::Real dZ = dZdP*(depth_of_extrap_in_p/amrex::Real(100.0));
                 amrex::Real dT = dZ*CRC_const3;
-                new_y[new_k] = (temp_extrap_starting_point+dT)*std::pow(amrex::Real(100000.0)/new_x_p[new_k], R_d/Cp_d);
+                new_y[new_k] = (temp_extrap_starting_point+dT)*std::pow(amrex::Real(100000.0)/new_x_p[new_k], RdoCp);
             } else {
                 // Use a constant value below ground.
                 // Comparable to the WRF default, extrap_type=two
@@ -206,7 +309,7 @@ lagrange_setup (char var_type,
         }
 
         if (order%2 != 0) {
-            if ((kl-((order+1)/2-1) >= 0) && (kr+((order+1)/2-1) <= orig_n-1)) {
+            if ((kl-((order+1)/2-1) >= 0) && (kr+((order+1)/2-1) <= orig_npts-1)) {
                 // Odd order interpolation.
                 int ksta = kl-(((order+1)/2)-1);
                 int kend = ksta+order;
@@ -273,7 +376,7 @@ lagrange_setup (char var_type,
                 lagrange_interp(1, orig_x_sub_p, orig_y_sub_p, new_x, new_y[new_k]);
             }
         } else if (order%2 == 0) {
-            if ((kl-(order/2) >= 0) && (kr+order/2 <= orig_n-1)) {
+            if ((kl-(order/2) >= 0) && (kr+order/2 <= orig_npts-1)) {
                 // Even order interpolation.
                 // Interpolate twice. Offset the range by 1 the 2nd time. Average the results.
                 amrex::Real new_y_l, new_y_r;
@@ -342,7 +445,7 @@ lagrange_setup (char var_type,
                     lagrange_interp(order, orig_x_sub_p, orig_y_sub_p, new_x, new_y_r);
                 }
                 new_y[new_k] = myhalf*(new_y_l+new_y_r);
-            } else if ((kl-(order/2-1) >= 0) && (kr+order/2 <= orig_n-1)) {
+            } else if ((kl-(order/2-1) >= 0) && (kr+order/2 <= orig_npts-1)) {
                 int ksta = kl-(order/2-1);
                 int kend = ksta+order;
 #ifndef AMREX_USE_GPU
@@ -373,7 +476,7 @@ lagrange_setup (char var_type,
                 }
 #endif
                 lagrange_interp(order, orig_x_sub_p, orig_y_sub_p, new_x, new_y[new_k]);
-            } else if ((kl-order/2 >= 0) && (kr+order/2-1 <= orig_n-1)) {
+            } else if ((kl-order/2 >= 0) && (kr+order/2-1 <= orig_npts-1)) {
                 int ksta = kl-order/2;
                 int kend = ksta+order;
 #ifndef AMREX_USE_GPU
@@ -444,15 +547,21 @@ lagrange_setup (char var_type,
     }
 }
 
+/**
+ * Compute isothermal pressure at height z.
+ */
 AMREX_FORCE_INLINE
 AMREX_GPU_DEVICE
 void
 calc_p_isothermal (const amrex::Real& z,
                    amrex::Real& p)
 {
-    p = p_0*exp(-CONST_GRAV*z/(amrex::Real(290.0)*R_d));
+    p = p_0*std::exp(-CONST_GRAV*z/(amrex::Real(290.0)*R_d));
 }
 
+/**
+ * Interpolate one metgrid column onto ERF vertical levels with quality control.
+ */
 AMREX_FORCE_INLINE
 AMREX_GPU_DEVICE
 void
@@ -483,15 +592,18 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
     int imax_orig = amrex::ubound(amrex::Box(orig_data)).x;
     int jmin_orig = amrex::lbound(amrex::Box(orig_data)).y;
     int jmax_orig = amrex::ubound(amrex::Box(orig_data)).y;
-    int kmax_orig = amrex::ubound(amrex::Box(orig_data)).z;
+    // The number of origin levels, 0 .. ubound: the loops below run k < kmax_orig, so taking
+    // ubound itself here would leave the top origin level out
+    int kmax_orig = amrex::ubound(amrex::Box(orig_data)).z + 1;
     int kmax_new  = kmax + 1;
 
-    AMREX_ASSERT(kmax_orig < 256);
-    AMREX_ASSERT(kmax_new  < 256);
+    // Checked on the host, in every build, by read_from_metgrid and init_from_metgrid
+    AMREX_ASSERT(kmax_orig <= METGRID_MAX_LEVELS);
+    AMREX_ASSERT(kmax_new  <  METGRID_MAX_LEVELS);
 
-    amrex::GpuArray<amrex::Real,256> new_z;
-    amrex::GpuArray<amrex::Real,256> new_p;
-    amrex::GpuArray<amrex::Real,256> new_data;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> new_z;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> new_p;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> new_data;
     amrex::Real* new_z_p = new_z.data();
     amrex::Real* new_p_p = new_p.data();
     amrex::Real* new_data_p = new_data.data();
@@ -507,7 +619,7 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
         calc_p_isothermal(new_z_p[k], new_p_p[k]);
     }
 
-    amrex::GpuArray<amrex::Real,256> orig_z;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> orig_z;
     amrex::Real* orig_z_p = orig_z.data();
     for (int k=0; k < kmax_orig; k++) {
         if (stag == 'M') {
@@ -531,10 +643,21 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
         }
     }
 
-    // Check if the data is top-down instead of bottom-up.
-    bool flip_data_required = false;
-    if (orig_z[1] > orig_z[kmax_orig-1]) flip_data_required = true;
-    if (flip_data_required) amrex::Abort("metgrid initialization flip_data_required. Not yet implemented.");
+    // Level 0 is the surface. metgrid writes the levels above it bottom-up for pressure-level
+    // input but top-down, in the order of the GRIB file, for model-level input such as HRRR's
+    // native hybrid levels (Vtable.raphrrr); WRF's real.exe accepts both. Read the levels
+    // above the surface through kmap, which puts them bottom-up either way.
+    amrex::GpuArray<int,METGRID_MAX_LEVELS> kmap;
+    const bool top_down = (kmax_orig > 2) && (orig_z_p[1] > orig_z_p[kmax_orig-1]);
+    kmap[0] = 0;
+    for (int k=1; k < kmax_orig; k++) {
+        kmap[k] = top_down ? kmax_orig - k : k;
+    }
+    if (top_down) {
+        for (int k=1, kk=kmax_orig-1; k < kk; k++, kk--) {
+            amrex::Real tmp = orig_z_p[k]; orig_z_p[k] = orig_z_p[kk]; orig_z_p[kk] = tmp;
+        }
+    }
 
     // Search for the first level above the surface in the origin data.
     // This is needed since the origin model topography will be
@@ -548,8 +671,8 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
     }
 
     int kend_order;
-    amrex::GpuArray<amrex::Real,256> ordered_z;
-    amrex::GpuArray<amrex::Real,256> ordered_data;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> ordered_z;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> ordered_data;
     amrex::Real* ordered_z_p = ordered_z.data();
     amrex::Real* ordered_data_p = ordered_data.data();
     if (k_above_sfc > 1) {
@@ -560,7 +683,7 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
         // Insert levels that are below the surface.
         for (int k=1; k < k_above_sfc; k++) {
             ordered_z_p[count] = orig_z_p[k];
-            ordered_data_p[count] = orig_data(i,j,k,src_comp);
+            ordered_data_p[count] = orig_data(i,j,kmap[k],src_comp);
             count++;
         }
 
@@ -611,7 +734,7 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
         // Insert levels that are above the surface.
         for (int k=knext; k < kmax_orig; k++) {
             ordered_z_p[count] = orig_z_p[k];
-            ordered_data_p[count] = orig_data(i,j,k,src_comp);
+            ordered_data_p[count] = orig_data(i,j,kmap[k],src_comp);
             count++;
         }
 
@@ -620,16 +743,18 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
         // The surface is the lowest level in the origin data.
 
         // Insert the surface.
-        ordered_z_p[0] = orig_z[0];
+        ordered_z_p[0] = orig_z_p[0];
         ordered_data_p[0] = orig_data(i,j,0,src_comp);
 
         // Similar to above, conditionally more strongly use the
         // surface data.
         int count = 1;
         int knext = count;
+        // The same ERF level as in the branch above: the surface is used through
+        // metgrid_force_sfc_k ERF levels, k = 0 .. metgrid_force_sfc_k-1
         if (metgrid_force_sfc_k > 0) {
             for (int k=knext; k < kmax_orig; k++) {
-                if (orig_z_p[k] > new_z_p[metgrid_force_sfc_k]) {
+                if (orig_z_p[k] > new_z_p[metgrid_force_sfc_k-1]) {
                     knext = k;
                     break;
                 }
@@ -646,7 +771,7 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
                 continue;
             }
             ordered_z_p[count] = orig_z_p[k];
-            ordered_data_p[count] = orig_data(i,j,k,src_comp);
+            ordered_data_p[count] = orig_data(i,j,kmap[k],src_comp);
             count++;
         }
         kend_order = count;
@@ -701,17 +826,18 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
 //        amrex::Abort("metgrid initialization, use_trop not yet implemented");
 //    }
 
-    amrex::GpuArray<amrex::Real,256> ordered_p;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> ordered_p;
     amrex::Real* ordered_p_p = ordered_p.data();
     for (int k=0; k < kend_order; k++) {
         calc_p_isothermal(ordered_z_p[k], ordered_p_p[k]);
     }
 
-    int new_n = 0;
-    int zap_final = 0;
-    amrex::GpuArray<amrex::Real,256> final_z;
-    amrex::GpuArray<amrex::Real,256> final_p;
-    amrex::GpuArray<amrex::Real,256> final_data;
+    // kfinal is the index of the topmost level retained in the final_*
+    // arrays, so those arrays hold kfinal+1 points.
+    int kfinal = 0;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> final_z;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> final_p;
+    amrex::GpuArray<amrex::Real,METGRID_MAX_LEVELS> final_data;
     amrex::Real* final_z_p = final_z.data();
     amrex::Real* final_p_p = final_p.data();
     amrex::Real* final_data_p = final_data.data();
@@ -719,21 +845,18 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
     final_p_p[0] = ordered_p[ksta];
     final_data_p[0] = ordered_data[ksta];
     for (int k=ksta+1; k <= kend; k++) {
-        if ((final_p_p[new_n]-ordered_p_p[k]) < metgrid_proximity) {
-            zap_final++;
-        } else {
-            new_n++;
-            final_z_p[new_n] = ordered_z_p[k];
-            final_p_p[new_n] = ordered_p_p[k];
-            final_data_p[new_n] = ordered_data_p[k];
-        }
+        // Skip levels that are "too close" to the prior retained level.
+        if ((final_p_p[kfinal]-ordered_p_p[k]) < metgrid_proximity) continue;
+        kfinal++;
+        final_z_p[kfinal] = ordered_z_p[k];
+        final_p_p[kfinal] = ordered_p_p[k];
+        final_data_p[kfinal] = ordered_data_p[k];
     }
-    kend -= zap_final;
 
     // Call the interpolator.
     lagrange_setup(var_type,
                    exp_interp,
-                   kend-ksta,
+                   kfinal+1,
                    kmax_new,
                    metgrid_order,
                    i,
@@ -746,8 +869,9 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
                    new_data_p);
 
     // Optionally replace the lowest level of data with the surface
-    // field from the origin data.
-    if (metgrid_retain_sfc) new_data[0] = ordered_data[0];
+    // field from the origin data.  That is origin level 0: ordered_data[0] is
+    // the surface only when no origin level lies below it.
+    if (metgrid_retain_sfc) new_data[0] = orig_data(i,j,0,src_comp);
 
     // Save the interpolated data.
     for (int k=0; k < kmax_new; k++) {
@@ -756,6 +880,9 @@ interpolate_column_metgrid (const bool& metgrid_use_below_sfc,
 
 }
 
+/**
+ * Linearly interpolate one metgrid column value onto an ERF point.
+ */
 AMREX_FORCE_INLINE
 AMREX_GPU_DEVICE
 amrex::Real
@@ -771,7 +898,8 @@ interpolate_column_metgrid_linear (const int& i,
     // This subroutine is a bit ham-handed and can be cleaned up later.
     int imax_orig = amrex::ubound(amrex::Box(orig_data)).x;
     int jmax_orig = amrex::ubound(amrex::Box(orig_data)).y;
-    int kmax_orig = amrex::ubound(amrex::Box(orig_data)).z;
+    // The number of origin levels, 0 .. ubound, so that the top one is searched too
+    int kmax_orig = amrex::ubound(amrex::Box(orig_data)).z + 1;
 
     amrex::Real z;
     if (stag == 'X') {
@@ -785,7 +913,10 @@ interpolate_column_metgrid_linear (const int& i,
                    new_z(i,j,k+1)+new_z(i,j+1,k+1)+new_z(i+1,j,k+1)+new_z(i+1,j+1,k+1));
     }
 
-    amrex::Real z0, z1;
+    // Initialized to NaN so that any path which fails to set them fails loudly
+    // (with amrex.fpe_trap_invalid=1) rather than returning plausible garbage.
+    amrex::Real z0 = std::numeric_limits<amrex::Real>::quiet_NaN();
+    amrex::Real z1 = std::numeric_limits<amrex::Real>::quiet_NaN();
     int klow   = -1;
     int khi0   = -1;
     amrex::Real dzlow =  amrex::Real(1.0e12);
@@ -833,6 +964,10 @@ interpolate_column_metgrid_linear (const int& i,
 
     // extrapolate below the bottom surface
     if (klow == -1) {
+        // klow was never found, so z0 was never set above. The two levels used
+        // here are khi0 and khi1, both above z, so z0 is the height at khi0 --
+        // which is exactly what the search loop left in z1 before we clobber it.
+        z0 = z1;
         int khi1   = -1;
         amrex::Real dzhi1 = -amrex::Real(1.0e12);
         for (int kk = 0; kk < kmax_orig; kk++) {
@@ -877,6 +1012,10 @@ interpolate_column_metgrid_linear (const int& i,
     } else if (khi0 == -1) {
         khi0 = klow - 1;
         int khi1 = klow;
+        // khi0 was never found, so z1 was never set above. The upper level used
+        // here is khi1 = klow, whose height is currently held in z0 -- capture
+        // it before z0 is recomputed at the new (lower) khi0.
+        z1 = z0;
         if (stag == 'M') {
             z0 = orig_z(i,j,khi0);
         }
@@ -914,6 +1053,9 @@ interpolate_column_metgrid_linear (const int& i,
     }
 }
 
+/**
+ * Convert relative humidity to vapor mixing ratio using WRF-compatible bounds.
+ */
 AMREX_FORCE_INLINE
 AMREX_GPU_DEVICE
 void
@@ -932,17 +1074,17 @@ rh_to_mxrat (int i,
     amrex::Real qv_min_p_safe = amrex::Real(110000.0); // WRF default value
     amrex::Real qv_min_flag   = amrex::Real(1.0e-6); // WRF default value
     amrex::Real qv_min_value  = amrex::Real(1.0e-6); // WRF default value
-    amrex::Real eps   = amrex::Real(0.622);
+    amrex::Real eps   = RdoRv;
     amrex::Real svp1  = amrex::Real(0.6112);
     amrex::Real svp2  = amrex::Real(17.67);
     amrex::Real svp3  = amrex::Real(29.65);
     amrex::Real svpt0 = amrex::Real(273.15);
     // WRF's method when model_config_rec%rh2qv_wrt_liquid=.true. (default behavior)
     if (temp(i,j,k) != zero) {
-        amrex::Real es=amrex::Real(0.01)*rhum(i,j,k)*svp1*amrex::Real(10.0)*exp(svp2*(temp(i,j,k)-svpt0)/(temp(i,j,k)-svp3));
+        amrex::Real es=amrex::Real(0.01)*rhum(i,j,k)*svp1*amrex::Real(10.0)*std::exp(svp2*(temp(i,j,k)-svpt0)/(temp(i,j,k)-svp3));
         if (es >= pres(i,j,k)/amrex::Real(100.0)) {
             // vapor pressure exceeds total pressure
-            mxrat(i,j,k,src_indx) = std::pow(amrex::Real(10.0), -6);
+            mxrat(i,j,k,src_indx) = amrex::Math::powi<-6>(amrex::Real(10.0));
         }
         else {
             mxrat(i,j,k,src_indx) = amrex::max(eps*es/(pres(i,j,k)/amrex::Real(100.0)-es), amrex::Real(1.0e-6));

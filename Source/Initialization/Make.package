@@ -1,14 +1,21 @@
 CEXE_sources += ERF_InitBCs.cpp
 CEXE_sources += ERF_InitCustomPertState.cpp
 CEXE_sources += ERF_InitCustomTerrain.cpp
+CEXE_sources += ERF_InitFromCustomBinary.cpp
 CEXE_sources += ERF_InitFromHSE.cpp
 CEXE_sources += ERF_InitFromInputSounding.cpp
 CEXE_sources += ERF_InitGeowind.cpp
 CEXE_sources += ERF_InitRayleigh.cpp
+CEXE_sources += ERF_RebuildBaseState.cpp
+CEXE_sources += ERF_NestedBaseState.cpp
 CEXE_sources += ERF_InitSponge.cpp
 CEXE_sources += ERF_Init1D.cpp
 CEXE_sources += ERF_InitTurbPert.cpp
+CEXE_headers += ERF_PerturbationWind.H
+CEXE_headers += ERF_WRFSurfaceFields.H
+CEXE_sources += ERF_WRFSurfaceFields.cpp
 CEXE_sources += ERF_InitImmersedForcing.cpp
+CEXE_sources += ERF_InitForEnsemble.cpp 
 
 ifeq ($(USE_WINDFARM),TRUE)
 CEXE_sources += ERF_InitWindFarm.cpp
@@ -16,7 +23,9 @@ endif
 
 ifeq ($(USE_NETCDF),TRUE)
 CEXE_headers += ERF_MetgridUtils.H
+CEXE_headers += ERF_MetgridLandUtils.H
 CEXE_sources += ERF_InitFromWRFInput.cpp
 CEXE_sources += ERF_InitFromMetgrid.cpp
+CEXE_sources += ERF_InitLandFromMetgrid.cpp
 CEXE_sources += ERF_InitFromNCFile.cpp
 endif

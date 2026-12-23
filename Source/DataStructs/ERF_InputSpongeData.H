@@ -9,7 +9,7 @@
 #include <AMReX_Gpu.H>
 #include <AMReX_Geometry.H>
 
-#include <ERF_Constants.H>
+#include <ERF_NumericalConstants.H>
 #include <ERF_Interpolation_1D.H>
 
 /**
@@ -18,13 +18,21 @@
  */
 struct InputSpongeData {
 public:
+    /**
+     * @brief Construct input sponge metadata from the ERF input namespace.
+     */
     InputSpongeData ()
     {
         // Text input_sounding file
         amrex::ParmParse pp("erf");
-        pp.query("input_sponge_file", input_sponge_file);
+        pp.queryAdd("input_sponge_file", input_sponge_file);
     }
 
+    /**
+     * @brief Read and interpolate the input sponge profile onto level-0 heights.
+     * @param geom Geometry defining the level-0 vertical domain.
+     * @param zlevels_stag Staggered vertical coordinates used for interpolation.
+     */
     void read_from_file (const amrex::Geometry &geom,
                          const amrex::Vector<amrex::Real>& zlevels_stag)
     {
@@ -61,9 +69,17 @@ public:
 
             // Read the vertical profile at each given height
             amrex::Real z, U, V;
+            int line_no = 0;
             while(std::getline(input_sponge_reader, line)) {
+                ++line_no;
+                // Blank lines and lines starting with '#' are not data
+                const auto first = line.find_first_not_of(" \t\r");
+                if (first == std::string::npos || line[first] == '#') { continue; }
                 std::istringstream iss_z(line);
-                iss_z >> z >> U >> V;
+                if (!(iss_z >> z >> U >> V)) {
+                    amrex::Abort("input_sponge file " + input_sponge_file + ", line " +
+                                 std::to_string(line_no) + ": expected three numbers (z U V)");
+                }
                 if (z == zbot) {
                     U_inp_sponge_tmp[0] = U;
                     V_inp_sponge_tmp[0] = V;
@@ -96,6 +112,10 @@ public:
         input_sponge_reader.close();
     }
 
+    /**
+     * @brief Return the number of interpolated input sponge samples.
+     * @return Number of stored sponge profile levels.
+     */
     int size () const
     {
         AMREX_ALWAYS_ASSERT(z_inp_sponge.size() == U_inp_sponge.size());
@@ -110,4 +130,15 @@ public:
     // - read from file
     amrex::Vector<amrex::Real> z_inp_sponge, U_inp_sponge, V_inp_sponge;
 };
+
+/**
+ * @var InputSpongeData::input_sponge_file
+ * @brief Path to the text file containing the sponge profile.
+ * @var InputSpongeData::z_inp_sponge
+ * @brief Interpolated sponge profile heights [m].
+ * @var InputSpongeData::U_inp_sponge
+ * @brief Interpolated target x velocity for sponge damping.
+ * @var InputSpongeData::V_inp_sponge
+ * @brief Interpolated target y velocity for sponge damping.
+ */
 #endif

@@ -1,22 +1,59 @@
 name: Style
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [development]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.ref }}-${{ github.head_ref }}-style
-  cancel-in-progress: true
+  group: ${{ github.event.pull_request.number || github.ref }}-${{ github.head_ref }}-style
+  cancel-in-progress: ${{ github.ref != 'refs/heads/development' }}
 
 jobs:
   tabs:
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Tabs
         run: .github/workflows/style/check_tabs.sh
 
   trailing_whitespaces:
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Trailing Whitespaces
         run: .github/workflows/style/check_trailing_whitespaces.sh
+
+  # Was its own workflow (codespell.yml); one workflow fewer to queue and to list as
+  # a required check, same job name.
+  codespell:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # First parent of the PR merge commit is its base.
+      - name: Check changed GoogleTest files for device lambdas
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git diff --name-only -z --diff-filter=ACMRT HEAD^1 HEAD -- Tests/Unit/ |
+            xargs -0 -r python3 .github/tests/check_gtest_device_lambdas.py
+      - name: Install codespell
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pip
+          pip3 install --user codespell
+      - name: Run codespell
+        run: codespell

@@ -17,6 +17,7 @@ Quick Diagnostic
    **Common causes:**
 
    * Missing ``craype-accel-*`` module on Cray GPU builds → See :ref:`troubleshoot-cray-accel`
+   * CUDA toolkit and ``cray-mpich`` versions incompatible → See :ref:`troubleshoot-cuda-version`
    * NetCDF/HDF5 not found → See :ref:`sec:build:library`
    * Wrong compiler detected → Check ``module list``
 
@@ -39,6 +40,19 @@ Quick Diagnostic
       CC --cray-print-opts=libs | grep -E 'cuda|mpi_gtl|mpich|libsci'
 
    If CUDA ``-L`` paths are missing (or stale), reload your machine profile/module stack and reconfigure from a clean build directory.
+
+.. dropdown:: Cray GPU link error: ``undefined reference to cudaMalloc@libcudart.so.NN``
+   :icon: info
+   :color: warning
+
+   A versioned ``@libcudart.so.NN`` suffix, or a ``libcudart.so.NN ... not found`` warning naming ``libmpi_gtl_cuda.so``, means the loaded CUDA toolkit and ``cray-mpich`` disagree on the CUDA runtime major version. CMake reports this as a broken C++ compiler.
+
+   .. code-block:: bash
+
+      readelf -d $CRAY_MPICH_ROOTDIR/gtl/lib/libmpi_gtl_cuda.so | grep -o 'libcudart\.so\.[0-9]*'
+      ls $CUDA_HOME/lib64/libcudart.so.*.*
+
+   A major-version disagreement between those two is the fault → See :ref:`troubleshoot-cuda-version`
 
 .. dropdown:: Compilation fails
    :icon: alert
@@ -95,6 +109,14 @@ Quick Diagnostic
 
    → See :ref:`verification` for full verification steps
 
+.. dropdown:: Run fails: ``error while loading shared libraries: libcudart.so.NN``
+   :icon: alert
+   :color: warning
+
+   The build succeeded but the job loads a different module stack than the build did, so
+   ``libcudart`` or Cray MPICH's ``libmpi_gtl_cuda`` resolves to a version that needs another
+   CUDA runtime major version → See :ref:`troubleshoot-runtime-libs`
+
 Build Process Issues
 --------------------
 
@@ -134,6 +156,137 @@ Load the module for your hardware:
 
    source Build/machines/perlmutter_erf.profile
    cmake -DERF_ENABLE_CUDA=ON ..
+
+.. _troubleshoot-cuda-version:
+
+CUDA Toolkit / Cray MPICH Version Mismatch
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Symptom:** On a Cray GPU build, CMake reports that the C++ compiler itself is broken, or Kokkos fails to compile. Neither message mentions modules, so both are easy to misread as a broken toolchain or an upstream bug.
+
+**Error:** the mismatch surfaces in one of two places, depending on which direction it goes.
+
+If the CUDA toolkit is *older* than the Cray MPICH GTL library expects, configure dies at ``project()``:
+
+.. code-block:: text
+
+   ld: warning: libcudart.so.13, needed by .../libmpi_gtl_cuda.so, not found
+   ld: .../libmpi_gtl_cuda.so: undefined reference to `cudaMalloc@libcudart.so.13'
+   CMake Error: The C++ compiler ".../CC" is not able to compile a simple test program.
+
+With the Kokkos 4.5.1 that ERF used (through EKAT) before the Kokkos 5 update, a CUDA toolkit *newer* than Kokkos supported let configure succeed and failed the compile instead:
+
+.. code-block:: text
+
+   Kokkos_Cuda_Instance.hpp: error: argument of type "size_t" is incompatible
+       with parameter of type "const cudaGraphEdgeData *"
+   Kokkos_Cuda_Instance.hpp: error: no suitable constructor exists to convert
+       from "int" to "cudaMemLocation"
+
+**Cause:** the CUDA runtime must match the one Cray MPICH was built against.
+
+* Cray MPICH's GPU Transport Layer (``libmpi_gtl_cuda.so``) records a specific CUDA runtime soname as a hard ``DT_NEEDED`` dependency. The wrapper links it unconditionally (not ``--as-needed``), so that soname must resolve even for a trivial test program. ``cray-mpich/9.1.0`` and later need ``libcudart.so.13``; ``8.1.28`` through ``9.0.1`` need ``libcudart.so.12``. A soname major-version mismatch cannot be papered over with ``-L``, ``-rpath``, or any other link flag.
+* The Kokkos now vendored under ``Submodules/kokkos`` (5.1) guards ``cudaGraphAddDependencies``, ``cudaMemAdvise``, and ``cudaMemPrefetchAsync`` on ``CUDART_VERSION >= 13000``, so RRTMGP builds accept either CUDA 12 (12.2 or newer, the Kokkos minimum) or CUDA 13. The older Kokkos 4.5.1 called all three with their pre-CUDA-13 signatures and forced CUDA 12; if the compile errors above appear, the Kokkos submodule is out of date (``git submodule update --init Submodules/kokkos``).
+
+**Diagnosis:** three commands establish whether this is the problem.
+
+.. code-block:: bash
+
+   # 1. Which CUDA runtime does the loaded MPI's GTL library demand?
+   readelf -d $CRAY_MPICH_ROOTDIR/gtl/lib/libmpi_gtl_cuda.so | grep -o 'libcudart\.so\.[0-9]*'
+
+   # 2. Which CUDA runtime is actually loaded?
+   ls $CUDA_HOME/lib64/libcudart.so.*.*
+
+   # 3. Confirm the dependency is genuinely unresolvable
+   ldd -r $CRAY_MPICH_ROOTDIR/gtl/lib/libmpi_gtl_cuda.so | grep 'not found'
+
+If (1) and (2) disagree in major version, that is the fault. These two loops then print the full compatibility matrix for the system, so a working pair can be read off directly:
+
+.. code-block:: bash
+
+   # CUDA runtimes installed on the system
+   for d in /opt/nvidia/hpc_sdk/Linux_x86_64/*/cuda/*/lib64; do
+     printf '%s: ' "$d"
+     ls $d/libcudart.so.*.* 2>/dev/null | xargs -r -n1 basename | tr '\n' ' '; echo
+   done
+
+   # CUDA runtime each installed cray-mpich demands
+   for g in /opt/cray/pe/mpich/*/gtl/lib/libmpi_gtl_cuda.so; do
+     printf '%s -> ' "$g"; readelf -d "$g" | grep -o 'libcudart\.so\.[0-9]*'
+   done
+
+**Solution:** source the machine profile, which uses the default ``cudatoolkit`` and
+``cray-mpich`` (a matched pair: CUDA 13 with ``cray-mpich`` 9.1.0):
+
+.. code-block:: bash
+
+   source Build/machines/perlmutter_erf.profile
+
+Or set a non-default pair by hand and verify it before configuring. A GNU Make build made this
+way also needs the same modules, and ``LD_LIBRARY_PATH`` set from them, at run time; see
+:ref:`troubleshoot-runtime-libs`.
+
+.. code-block:: bash
+
+   module load cudatoolkit/12.9
+   module swap cray-mpich cray-mpich/9.0.1
+
+   # expect libcudart.so.12, matching cudatoolkit/12.9
+   readelf -d $CRAY_MPICH_ROOTDIR/gtl/lib/libmpi_gtl_cuda.so | grep -o 'libcudart\.so\.[0-9]*'
+
+Then reconfigure in a **fresh** build directory, not the one that failed — ERF's Cray detection writes ``CMAKE_*_STANDARD_LIBRARIES`` into the cache with ``FORCE``, so those values do not re-derive on a reconfigure. See :ref:`troubleshoot-cache`.
+
+.. note::
+   The default ``cray-mpich`` advances with the CPE release, and the defaults move as a pair, so
+   the Perlmutter profile follows them rather than pinning. Pinning only part of the stack is
+   what breaks: the pinned ``cudatoolkit`` stays put while anything resolved through
+   ``/opt/cray/pe/lib64`` follows the new default (see :ref:`troubleshoot-runtime-libs`).
+
+.. tip::
+   Both AMReX and the vendored Kokkos guard these CUDA APIs on ``CUDART_VERSION >= 13000``, so either matched pair (CUDA 12 with ``cray-mpich`` 8.1.28–9.0.1, or CUDA 13 with ``cray-mpich`` 9.1.0 and later) builds with or without Kokkos.
+
+.. _troubleshoot-runtime-libs:
+
+Run-Time ``libcudart.so.NN`` Not Found (Cray)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Symptom:** the build succeeds, but the job dies at startup:
+
+.. code-block:: text
+
+   ./ERF3d.gnu.TEST.MPI.CUDA.NC.NMP.RRTMGP.ex: error while loading shared libraries:
+   libcudart.so.13: cannot open shared object file: No such file or directory
+
+**Cause:** the Cray PE does not embed library paths in executables. GNU Make CUDA builds link
+with ``nvcc``, so at run time ``libcudart`` comes from whatever ``cudatoolkit`` is loaded, and
+``libmpi_gtl_cuda.so.0`` (and the other Cray libraries) come from ``LD_LIBRARY_PATH`` or
+``/opt/cray/pe/lib64``. The latter always points at the *default* ``cray-mpich``, whose GTL
+needs the default CUDA runtime major version. Two ways to hit it:
+
+* Built with the defaults (CUDA 13), run in a job that loads ``cudatoolkit/12.x``: the
+  executable and the default GTL both need ``libcudart.so.13``, which is not on the path.
+* Built with a non-default pair (e.g. ``cudatoolkit/12.9`` and ``cray-mpich/9.0.1``): even in
+  the same environment, the GTL found in ``/opt/cray/pe/lib64`` is the default 9.1.0 one and
+  needs ``libcudart.so.13``.
+
+CMake builds are not affected: CMake records the full library paths it linked as the
+executable's rpath.
+
+**Diagnosis:** run ``ldd`` in the job's environment (after its ``module load`` lines):
+
+.. code-block:: bash
+
+   ldd ./ERF3d.*.ex | grep -E 'not found|libcudart|libmpi_gtl_cuda'
+
+**Solution:** build and run with the same modules. Source the machine profile in the batch
+script as well as before building (the Perlmutter sbatch example does). If the modules include
+non-default Cray versions, also put their library directories ahead of the defaults:
+
+.. code-block:: bash
+
+   source Build/machines/perlmutter_erf.profile
+   export LD_LIBRARY_PATH=$CRAY_LD_LIBRARY_PATH:$LD_LIBRARY_PATH
 
 .. _troubleshoot-memory:
 

@@ -1,13 +1,20 @@
 #ifndef ERF_MYNN_STRUCT_H_
 #define ERF_MYNN_STRUCT_H_
 
+#include <AMReX_Enum.H>
+
 #include "ERF_Constants.H"
 
-enum struct MYNNConfigType {
-    NN09 = 0, // Nakanishi & Niino 2009, J Met Soc Japan
-    CHEN2021  // Chen & Bryan 2021, JAS
-};
+// NN09     : Nakanishi & Niino 2009, J Met Soc Japan -- Lt_alpha = 0.23
+// Chen2021 : Chen & Bryan 2021, JAS                  -- Lt_alpha = 0.10, and
+//            the master length scale is the inverse-square (rather than
+//            inverse) sum of l_S, l_T and l_B.
+// NN09 must stay first so that the zero value remains the default.
+AMREX_ENUM(MYNNConfigType, NN09, Chen2021);
 
+/**
+ * @brief Coefficients and stability functions for the Level 2.5 MYNN closure.
+ */
 struct MYNNLevel25 {
 
     /*
@@ -16,12 +23,12 @@ struct MYNNLevel25 {
      */
     AMREX_GPU_DEVICE
     AMREX_FORCE_INLINE
-    void calc_stability_funcs(amrex::Real& SM,
-                              amrex::Real& SH,
-                              amrex::Real& SQ,
-                              const amrex::Real GM,
-                              const amrex::Real GH,
-                              const amrex::Real alphac = one) const
+    void calc_stability_funcs (amrex::Real& SM,
+                               amrex::Real& SH,
+                               amrex::Real& SQ,
+                               const amrex::Real GM,
+                               const amrex::Real GH,
+                               const amrex::Real alphac = one) const
     {
         amrex::Real alphac2 = alphac * alphac;
 
@@ -36,7 +43,7 @@ struct MYNNLevel25 {
         amrex::Real D = Phi2*Phi4 + Phi5*Phi3;      // NN09 Eqn. 31
         SM = alphac * A1 * (Phi3 - 3*C1*Phi4) / D;  // NN09 Eqn. 27
         SH = alphac * A2 * (Phi2 + 3*C1*Phi5) / D;  // NN09 Eqn. 28
-        SQ = SQfac * SM;                            // NN09 Eqn. 67
+        SQ = SQfac  * SM;                           // NN09 Eqn. 67
     }
 
     // Closure coefficients (from Nakanishi & Niino 2009 [NN09])
@@ -55,17 +62,41 @@ struct MYNNLevel25 {
 
     // Clipping (defaults from WRF v4.5.0 onward)
     amrex::Real SMmin = zero;
-    amrex::Real SMmax = amrex::Real(1.0e34);
+    amrex::Real SMmax = bogus_large_value;
     amrex::Real SHmin = zero;
-    amrex::Real SHmax = amrex::Real(4.0);
+    amrex::Real SHmax = amrex::Real(4);
+    amrex::Real SQmin = zero;
+    amrex::Real SQmax = SQfac * SHmax;
 
-    MYNNConfigType config;
+    MYNNConfigType config = MYNNConfigType::NN09;
 
-    // Calculate eddy diffusivity for moisture variables
-    bool diffuse_moistvars = false;
+    // Coefficient on the ABL-depth length scale, l_T = Lt_alpha*<zq>/<q>
+    // (NN09, Eqn. 54).  Set from `config` in TurbChoice::init_params -- 0.23
+    // for NN09, 0.10 for Chen2021 -- and then overridable on its own with
+    // erf.pbl_mynn_Lt_alpha.  Mellor-Yamada 1982, which COAMPS uses, takes 0.1.
+    amrex::Real Lt_alpha = amrex::Real(0.23);
+
+    // Use the surface-layer length scale l_S alone as the master length scale in the
+    // first cell (erf.pbl_mynn_surface_lm), matching the MOST shear its production is
+    // built from, instead of the harmonic sum with l_T and l_B.  Off by default.
+    bool surface_lm = false;
 };
 
+/**
+ * @brief Coefficients and stability functions for the Level 2 MYNN closure.
+ */
 struct MYNNLevel2 {
+    /**
+     * @brief Initialize Level 2 closure coefficients from Level 2.5 coefficients.
+     * @param[in] A1_lvl25 Level 2.5 coefficient A1.
+     * @param[in] A2_lvl25 Level 2.5 coefficient A2.
+     * @param[in] B1 Closure coefficient B1.
+     * @param[in] B2 Closure coefficient B2.
+     * @param[in] C1 Closure coefficient C1.
+     * @param[in] C2 Closure coefficient C2.
+     * @param[in] C3 Closure coefficient C3.
+     * @param[in] C5 Closure coefficient C5.
+     */
     void init_coeffs (amrex::Real A1_lvl25,
                       amrex::Real A2_lvl25,
                       amrex::Real B1,
@@ -91,15 +122,27 @@ struct MYNNLevel2 {
         initialized = true;
     }
 
+    /**
+     * @brief Calculate the reduced Richardson number.
+     * @param[in] GM Momentum gradient.
+     * @param[in] GH Heat gradient.
+     * @return Reduced Richardson number.
+     */
     AMREX_GPU_DEVICE
     AMREX_FORCE_INLINE
     amrex::Real calc_Rf (const amrex::Real GM, const amrex::Real GH) const
     {
         AMREX_ASSERT(initialized);
-        amrex::Real Ri = -GH/(GM + eps);
+        amrex::Real lGM = std::copysign(std::max(std::fabs(GM),eps),GM);
+        amrex::Real Ri  = -GH/lGM;
         return Ri1*(Ri + Ri2 - std::sqrt(Ri*Ri - Ri3*Ri + Ri2*Ri2));
     }
 
+    /**
+     * @brief Calculate the heat stability function.
+     * @param[in] Rf Reduced Richardson number.
+     * @return Heat stability function.
+     */
     AMREX_GPU_DEVICE
     AMREX_FORCE_INLINE
     amrex::Real calc_SH (const amrex::Real Rf) const
@@ -108,9 +151,14 @@ struct MYNNLevel2 {
         return three*A2*(gam1+gam2)*(Rfc-Rf)/(one-Rf);
     }
 
+    /**
+     * @brief Calculate the momentum stability function.
+     * @param[in] Rf Reduced Richardson number.
+     * @return Momentum stability function.
+     */
     AMREX_GPU_DEVICE
     AMREX_FORCE_INLINE
-    amrex::Real calc_SM(const amrex::Real Rf) const
+    amrex::Real calc_SM (const amrex::Real Rf) const
     {
         AMREX_ASSERT(initialized);
         return A1*F1/(A2*F2) * (Rf1-Rf) / (Rf2-Rf) * calc_SH(Rf);

@@ -1,21 +1,138 @@
 #include <ERF_FillPatcher.H>
+#include <ERF_TileNoZ.H>
 #include <AMReX_Arena.H>
 #include <AMReX_InterpFaceReg_3D_C.H>
 
+#include <cmath>
+
 using namespace amrex;
 
-/*
+namespace {
+
+/**
+ * Whether the coarse face of direction idim at (ic,jc,kc) lies between two coarse cells that the
+ * fine level covers (cov holds 1 in them): two-way coupling replaces such a face by the average of
+ * the fine faces over it, which the fine level has itself projected.  Never, when skip is false.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+bool cf_crse_face_covered (Array4<int const> const& cov, bool skip, int ic, int jc, int kc, int idim) noexcept
+{
+    if (!skip) { return false; }
+    const int il = ic - ((idim == 0) ? 1 : 0);
+    const int jl = jc - ((idim == 1) ? 1 : 0);
+    const int kl = kc - ((idim == 2) ? 1 : 0);
+    if (!cov.contains(ic,jc,kc) || !cov.contains(il,jl,kl)) { return false; }
+    return (cov(ic,jc,kc) != 0) && (cov(il,jl,kl) != 0);
+}
+
+/**
+ * interp_face_reg (AMReX_InterpFaceReg_3D_C.H) for one component, except that with skip (two-way
+ * coupling) a tangential slope is not taken from a coarse face the fine level covers on both
+ * sides.  The fine faces over a coarse face would then depend on what the two-way average-down
+ * puts into the covered coarse faces -- at a re-entrant corner of the fine level, where the plane
+ * of a coarse/fine face runs on into the region the level covers -- and the coarse/fine faces it
+ * fills at the start of a coarse step would differ from the ones the fine level was projected with
+ * at the end of the last.  There the slope in that direction is left out, as interp_face_reg does
+ * at the edge of the domain.  With one-way coupling the covered coarse faces keep the coarse
+ * level's own values, the fill is consistent from one step to the next, and nothing is left out.
+ * Everywhere else this is interp_face_reg, bit for bit.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+void cf_interp_face_reg (int i, int j, int k, IntVect const& rr, Array4<Real> const& fine,
+                         Array4<Real const> const& crse, Array4<int const> const& cov, bool skip,
+                         Box const& domface, int idim) noexcept
+{
+    const int ic = amrex::coarsen(i,rr[0]);
+    const int jc = amrex::coarsen(j,rr[1]);
+    const int kc = amrex::coarsen(k,rr[2]);
+    fine(i,j,k,0) = crse(ic,jc,kc,0);
+
+    const int fidx[3] = {i, j, k};
+    const int cidx[3] = {ic, jc, kc};
+    for (int t = 0; t < AMREX_SPACEDIM; ++t) {
+        if (t == idim || rr[t] <= 1) { continue; }
+        if (cidx[t] == domface.smallEnd(t) || cidx[t] == domface.bigEnd(t)) { continue; }
+        const int dt[3] = {(t == 0) ? 1 : 0, (t == 1) ? 1 : 0, (t == 2) ? 1 : 0};
+        const int ip = ic+dt[0], jp = jc+dt[1], kp = kc+dt[2];
+        const int im = ic-dt[0], jm = jc-dt[1], km = kc-dt[2];
+        if (cf_crse_face_covered(cov, skip, ip, jp, kp, idim) ||
+            cf_crse_face_covered(cov, skip, im, jm, km, idim)) { continue; }
+
+        const Real cp = crse(ip,jp,kp,0);
+        const Real c0 = crse(ic,jc,kc,0);
+        const Real cm = crse(im,jm,km,0);
+        Real sf = Real(1.0);
+        const Real dc = Real(0.5) * (cp - cm);
+        const Real df = Real(2.0) * (cp - c0);
+        const Real db = Real(2.0) * (c0 - cm);
+        Real sl = (df*db >= Real(0.0)) ? amrex::min(std::abs(df),std::abs(db)) : Real(0.);
+        sl = std::copysign(Real(1.),dc)*amrex::min(sl,std::abs(dc));
+        if (dc != Real(0.0)) {
+            sf = amrex::min(sf, sl / dc);
+        }
+        const Real off = (static_cast<Real>(fidx[t] - cidx[t]*rr[t]) + Real(0.5)) / Real(rr[t]) - Real(0.5);
+        fine(i,j,k,0) += off * dc * sf;
+    }
+}
+
+/**
+ * Whether the face between the cells (i,j,k) and (i-di,j-dj,k-dk) touches a fully solid cell
+ * (solid fraction one). Plain functions, not lambdas, so the kernels below can call them.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+bool cf_face_solid (Array4<Real const> const& tb, int i, int j, int k, int di, int dj, int dk) noexcept
+{
+    return (tb(i,j,k) >= Real(1.0)) || (tb(i-di,j-dj,k-dk) >= Real(1.0));
+}
+
+/**
+ * Height of the immersed surface in column (i,j): the bottom of cell klo, plus one cell height per
+ * fully solid cell from klo up, plus the solid fraction of the first cell that is not fully solid.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real cf_wall_height (Array4<Real const> const& tb, int i, int j, int klo, int khi, Real zlo, Real dz) noexcept
+{
+    Real h = Real(0.0);
+    for (int k = klo; k <= khi; ++k) {
+        const Real b = tb(i,j,k);
+        if (b >= Real(1.0)) { h += Real(1.0); }
+        else { h += amrex::max(b, Real(0.0)); break; }
+    }
+    return zlo + dz * (static_cast<Real>(klo) + h);
+}
+
+/**
+ * Integral of ln(1 + z/z0) over the fluid part of a face spanning [zb, zb + dz], with z the height
+ * above the surface zs: I(Z) = (z0 + Z) ln(1 + Z/z0) - Z between Z = max(zs, zb) - zs and
+ * Z = zb + dz - zs. This is the flux a log profile puts through the fluid part of the face, so the
+ * weight carries the fluid area fraction of a partly solid face as well as the profile's shape.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real cf_loglaw_weight (Real zs, Real zb, Real dz, Real z0) noexcept
+{
+    const Real za = amrex::max(amrex::max(zs, zb) - zs, Real(0.0));
+    const Real zt = amrex::max(zb + dz - zs, Real(0.0));
+    if (!(zt > za)) { return Real(0.0); }
+    const Real It = (z0 + zt) * std::log(Real(1.0) + zt / z0) - zt;
+    const Real Ia = (z0 + za) * std::log(Real(1.0) + za / z0) - za;
+    return It - Ia;
+}
+
+} // namespace
+
+/**
  * Fill valid and ghost data with the "state data" at the given time
  *
- * @param[in] fba    BoxArray of data to be filled at fine level
- * @param[in] fdm    DistributionMapping of data to be filled at fine level
- * @param[in] fgeom  container of geometry information at fine level
- * @param[in] cba    BoxArray of data to be filled at coarse level
- * @param[in] cdm    DistributionMapping of data to be filled at coarse level
- * @param[in] cgeom  container of geometry information at coarse level
- * @param[in] nghost number of ghost cells to be filled
- * @param[in] ncomp  number of components to be filled
- * @param[in] interp interpolation operator to be used
+ * @param[in] fba        BoxArray of data to be filled at fine level
+ * @param[in] fdm        DistributionMapping of data to be filled at fine level
+ * @param[in] fgeom      container of geometry information at fine level
+ * @param[in] cba        BoxArray of data to be filled at coarse level
+ * @param[in] cdm        DistributionMapping of data to be filled at coarse level
+ * @param[in] cgeom      container of geometry information at coarse level
+ * @param[in] nghost     number of ghost cells to be filled
+ * @param[in] nghost_set number of ghost cells in the set region
+ * @param[in] ncomp      number of components to be filled
+ * @param[in] interp     interpolation operator to be used
  */
 
 ERFFillPatcher::ERFFillPatcher (BoxArray const& fba, DistributionMapping const& fdm,
@@ -41,18 +158,19 @@ ERFFillPatcher::ERFFillPatcher (BoxArray const& fba, DistributionMapping const& 
 }
 
 
-/*
+/**
  * Redefine the coarse and fine patch MultiFabs.
  *
- * @param[in] fba    BoxArray of data to be filled at fine level
- * @param[in] fdm    DistributionMapping of data to be filled at fine level
- * @param[in] fgeom  container of geometry information at fine level
- * @param[in] cba    BoxArray of data to be filled at coarse level
- * @param[in] cdm    DistributionMapping of data to be filled at coarse level
- * @param[in] cgeom  container of geometry information at coarse level
- * @param[in] nghost number of ghost cells to be filled
- * @param[in] ncomp  number of components to be filled
- * @param[in] interp interpolation operator to be used
+ * @param[in] fba        BoxArray of data to be filled at fine level
+ * @param[in] fdm        DistributionMapping of data to be filled at fine level
+ * @param[in] fgeom      container of geometry information at fine level
+ * @param[in] cba        BoxArray of data to be filled at coarse level
+ * @param[in] cdm        DistributionMapping of data to be filled at coarse level
+ * @param[in] cgeom      container of geometry information at coarse level
+ * @param[in] nghost     number of ghost cells to be filled
+ * @param[in] nghost_set number of ghost cells in the set region
+ * @param[in] ncomp      number of components to be filled
+ * @param[in] interp     interpolation operator to be used
  */
 void ERFFillPatcher::Define (BoxArray const& fba, DistributionMapping const& fdm,
                              Geometry const& fgeom,
@@ -76,6 +194,7 @@ void ERFFillPatcher::Define (BoxArray const& fba, DistributionMapping const& fdm
     if (m_cf_crse_data_old) m_cf_crse_data_old.reset();
     if (m_cf_crse_data_new) m_cf_crse_data_new.reset();
     if (m_cf_mask) m_cf_mask.reset();
+    if (m_crse_covered) m_crse_covered.reset();
 
     // Index type for the BL/BA
     IndexType m_ixt = fba.ixType();
@@ -103,19 +222,51 @@ void ERFFillPatcher::Define (BoxArray const& fba, DistributionMapping const& fdm
     m_cf_crse_data_old = std::make_unique<MultiFab> (cf_cba, fdm, m_ncomp, 0);
     m_cf_crse_data_new = std::make_unique<MultiFab> (cf_cba, fdm, m_ncomp, 0);
 
+    // Which coarse cells the fine level covers, on the coarse boxes as cells grown by one, so that
+    //    InterpFace can tell the coarse faces between two covered cells (cf_interp_face_reg)
+    {
+        const BoxArray cf_cells = amrex::convert(cf_cba, IntVect(0));
+        m_crse_covered = std::make_unique<iMultiFab> (cf_cells, fdm, 1, 1);
+        m_crse_covered->setVal(0);
+        BoxArray covered_ba = amrex::convert(fba, IntVect(0));
+        covered_ba.coarsen(m_ratio);
+        const std::vector<IntVect> pshifts = m_cgeom.periodicity().shiftIntVect();
+        for (MFIter mfi(*m_crse_covered); mfi.isValid(); ++mfi) {
+            const Box& gbx = mfi.fabbox();
+            const Array4<int>& cv = m_crse_covered->array(mfi);
+            for (const auto& sh : pshifts) {
+                for (const auto& is : covered_ba.intersections(gbx + sh)) {
+                    const Box b = is.second - sh;
+                    ParallelFor(b, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept { cv(i,j,k) = 1; });
+                }
+            }
+        }
+    }
+
     // Integer masking array
     m_cf_mask = std::make_unique<iMultiFab> (fba, fdm, 1, 0);
 
-    // Populate mask array
-    if (nghost_set <= 0) {
-        m_cf_mask->setVal(m_set_mask);
-        BuildMask(fba,nghost_set,m_set_mask-1);
-    } else {
-        m_cf_mask->setVal(m_relax_mask);
-        BuildMask(fba,nghost,m_relax_mask-1);
-    }
+    // Populate mask array.  BuildMask(fba, n, val) sets val in every cell farther than
+    //    -n cells (n <= 0) from the coarse-fine boundary, so after these three steps the band
+    //    of width -nghost_set holds m_set_mask, the band out to -nghost holds m_relax_mask,
+    //    and the rest of the fine level holds 0
+    //
+    // NOTE: the relax band is not currently used.  Nothing calls FillRelax, and
+    //    ERF::ReadParameters requires cf_width = 0 with two-way coupling, so the band is
+    //    empty there; with one-way coupling a cf_width > 0 builds it but nothing reads it.
+    //    It is kept so that relaxation can be re-enabled.
+    m_cf_mask->setVal(m_set_mask);
+    BuildMask(fba,nghost_set,m_relax_mask);
+    BuildMask(fba,nghost,0);
 }
 
+/**
+ * Build the coarse-fine mask for set and relax regions.
+ *
+ * @param[in] fba      BoxArray of data to be filled at fine level
+ * @param[in] nghost   number of ghost cells defining the region width
+ * @param[in] mask_val value assigned to selected mask cells
+ */
 void ERFFillPatcher::BuildMask (BoxArray const& fba,
                                 int nghost,
                                 int mask_val)
@@ -132,22 +283,38 @@ void ERFFillPatcher::BuildMask (BoxArray const& fba,
         BoxList bl_mf = fba.boxList();
         BoxList bl_mf_new;
         for (auto& b : bl_mf) {
+            Box bcc(b); bcc.enclosedCells();
+
+            // Per direction, collect the periodic shifts that can bring this box back
+            // into the bounding box.  A box only has an image across a face it actually
+            // touches, and a box that spans the domain in a direction touches both.
+            int shift[AMREX_SPACEDIM][3];
+            int nshift[AMREX_SPACEDIM];
             for (int dim = 0; dim < AMREX_SPACEDIM; dim++) {
+                int ns = 0;
+                shift[dim][ns++] = 0;                       // the box where it already is
                 if (m_fgeom.isPeriodic(dim)) {
                     int n = domain_cc.length(dim);
-                    if (b.smallEnd(dim) == fdomain.smallEnd(dim)) {
-                        Box bb_lo(b); bb_lo.enclosedCells(); bb_lo.shift(dim,n); bb_lo.setType(b.ixType());
-                        bb_lo &= fba_bnd;
-                        bl_mf_new.push_back(bb_lo);
-                    }
-                    Box bb_hi(b); bb_hi.enclosedCells();
-                    if (bb_hi.bigEnd(dim) == fdomain.bigEnd(dim)) {
-                        bb_hi.shift(dim,-n); bb_hi.setType(b.ixType());
-                        bb_hi &= fba_bnd;
-                        bl_mf_new.push_back(bb_hi);
-                    }
-               } // periodic
-            } // dim
+                    if (bcc.smallEnd(dim) == domain_cc.smallEnd(dim)) { shift[dim][ns++] =  n; }
+                    if (bcc.bigEnd(dim)   == domain_cc.bigEnd(dim)  ) { shift[dim][ns++] = -n; }
+                }
+                nshift[dim] = ns;
+            }
+
+            // Every *combination* of those shifts, not one direction at a time.  In a
+            // multiply periodic domain a fine patch sitting in a periodic corner also
+            // has diagonal images, e.g. (+Lx,+Ly); shifting along single axes alone
+            // never generates those, and complementIn then reports the corner cells as
+            // uncovered coarse-fine boundary.
+            for (int kk(0); kk < nshift[2]; ++kk) {
+            for (int jj(0); jj < nshift[1]; ++jj) {
+            for (int ii(0); ii < nshift[0]; ++ii) {
+                if (ii == 0 && jj == 0 && kk == 0) { continue; }  // already in bl_mf
+                Box bb(b);
+                bb.shift(IntVect(shift[0][ii],shift[1][jj],shift[2][kk]));
+                bb &= fba_bnd;
+                if (bb.ok()) { bl_mf_new.push_back(bb); }
+            }}} // shift combinations
         } // bl_mf
 
         for (auto& b : bl_mf_new) {
@@ -168,7 +335,17 @@ void ERFFillPatcher::BuildMask (BoxArray const& fba,
     // com_bl cannot be null since we grew with halo cells
     AMREX_ALWAYS_ASSERT(com_bl.size() > 0);
 
-    IntVect box_grow_vect(-nghost,-nghost,0);
+    // A band of width -nghost fine cells inside every coarse/fine face, including the top and
+    // bottom faces of a level that does not reach the top or bottom of the domain (issue 4303)
+    IntVect box_grow_vect(-nghost,-nghost,-nghost);
+
+    // In z, only those coarse/fine faces start a band: drop the part of the complement that lies
+    // above or below a non-periodic domain, so a level that does reach the top or bottom gets no
+    // band at the physical boundary (in x and y the complement is used as it is)
+    Box zdomain = convert(m_fgeom.Domain(), fba.ixType());
+    zdomain.setRange(0, fba_bnd.smallEnd(0), fba_bnd.length(0));
+    zdomain.setRange(1, fba_bnd.smallEnd(1), fba_bnd.length(1));
+    const bool clip_z = (nghost != 0) && !m_fgeom.isPeriodic(2);
 
     // cf_set_width = cf_width = 0 is a special case
     // In this case we set only the normal velocities
@@ -185,12 +362,17 @@ void ERFFillPatcher::BuildMask (BoxArray const& fba,
     }
 
     // Grow the complement boxes and trim with the bounding box
-    Vector<Box>& com_bl_v = com_bl.data();
-    for (int i(0); i<com_bl.size(); ++i) {
-        Box& bx = com_bl_v[i];
+    BoxList grown_bl(fba.ixType());
+    for (Box bx : com_bl) {
+        if (clip_z) {
+            bx &= zdomain;
+            if (!bx.ok()) { continue; }
+        }
         bx.grow(box_grow_vect);
         bx &= fba_bnd;
+        grown_bl.push_back(bx);
     }
+    com_bl = std::move(grown_bl);
 
 
     // Do second complement with the grown boxes
@@ -212,7 +394,7 @@ void ERFFillPatcher::BuildMask (BoxArray const& fba,
     }
 }
 
-/*
+/**
  * Register the coarse data to be used by the ERFFillPatcher
  *
  * @param[in] crse_data data at old and new time at coarse level
@@ -220,15 +402,16 @@ void ERFFillPatcher::BuildMask (BoxArray const& fba,
  */
 
 void ERFFillPatcher::RegisterCoarseData (Vector<MultiFab const*> const& crse_data,
-                                         Vector<Real> const& crse_time)
+                                         Vector<double> const& crse_time)
 {
     AMREX_ALWAYS_ASSERT(crse_data.size() == 2); // old and new
     AMREX_ALWAYS_ASSERT(crse_time[1] >= crse_time[0]);
 
-    // NOTE: CoarseBox with CellConsLinear interpolation grows the
-    //       box by 1 in all directions. This pushes the domain for
-    //       m_cf_crse_data into ghost cells in the z-dir. So we need
-    //       to include ghost cells for crse_data when doing the copy
+    // NOTE: CoarseBox grows the coarsened fine box by one cell in each direction whose
+    //       refinement ratio is > 1 (and, for face_cons_linear_interp, that is cell-centered).
+    //       Where the fine level touches the domain boundary, the grown box reaches past the
+    //       coarse domain (e.g. in z when the vertical ratio is > 1), so include the ghost
+    //       cells of crse_data in the copy
     IntVect src_ng = crse_data[0]->nGrowVect();
     IntVect dst_ng = m_cf_crse_data_old->nGrowVect();
 
@@ -243,14 +426,18 @@ void ERFFillPatcher::RegisterCoarseData (Vector<MultiFab const*> const& crse_dat
     m_dt_crse = crse_time[1] - crse_time[0];
 }
 
+/**
+ * Interpolate coarse data to fine face-centered data selected by the mask.
+ *
+ * @param[in,out] fine     fine-level data to fill
+ * @param[in]     crse     coarse-level data to interpolate from
+ * @param[in]     mask_val mask value selecting cells to fill
+ */
 void ERFFillPatcher::InterpFace (MultiFab& fine,
                                  MultiFab const& crse,
                                  int mask_val)
 {
-    int ncomp = 1;
     IntVect ratio = m_ratio;
-
-    FArrayBox slope;
 
     //
     // This box is only used to make sure we don't look outside
@@ -268,99 +455,153 @@ void ERFFillPatcher::InterpFace (MultiFab& fine,
         }
     }
 
-    for (MFIter mfi(fine); mfi.isValid(); ++mfi)
+    // The direction of the faces
+    IndexType const ixt = fine.ixType();
+    const int ldir = (ixt.nodeCentered(0)) ? 0 : ((ixt.nodeCentered(1)) ? 1 : 2);
+    const int rn   = ratio[ldir];
+    const bool skip = m_skip_covered_slopes;
+
+    // Here do interpolation in the tangential directions, on the fine faces that lie on a coarse
+    //    face.  Each reads the coarse data only, so the tiles are independent.
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(fine, TilingIfNotGPU()); mfi.isValid(); ++mfi)
     {
-        Box const& fbx = mfi.validbox();
-
-        slope.resize(fbx,ncomp,The_Async_Arena());
-
+        const Box bx = mfi.tilebox();
         Array4<Real> const&       fine_arr = fine.array(mfi);
-        Array4<Real> const&      slope_arr = slope.array();
         Array4<Real const> const& crse_arr = crse.const_array(mfi);
         Array4<int const> const&  mask_arr = m_cf_mask->const_array(mfi);
-
-        if (fbx.type(0) == IndexType::NODE) // x-faces
+        Array4<int const> const&   cov_arr = m_crse_covered->const_array(mfi);
+        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // Here do interpolation in the tangential directions
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D_FLAG(RunOn::Gpu,fbx,i,j,k,
+            if (mask_arr(i,j,k) == mask_val) {
+                const int n = (ldir == 0) ? i : ((ldir == 1) ? j : k);
+                if (n-coarsen(n,rn)*rn == 0) {
+                    cf_interp_face_reg(i,j,k,ratio,fine_arr,crse_arr,cov_arr,skip,per_grown_domain,ldir);
+                }
+            }
+        });
+    }
+
+    // Here do interpolation in the normal direction
+    //    using the fine values that have already been filled.  The two it reads may belong to
+    //    another tile, so this is a loop of its own; it writes only the faces between them.
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(fine, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+    {
+        const Box bx = mfi.tilebox();
+        Array4<Real> const&       fine_arr = fine.array(mfi);
+        Array4<int const> const&  mask_arr = m_cf_mask->const_array(mfi);
+        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            if (mask_arr(i,j,k) == mask_val) {
+                const int n  = (ldir == 0) ? i : ((ldir == 1) ? j : k);
+                const int nn = coarsen(n,rn);
+                if (n-nn*rn != 0) {
+                    Real const w = static_cast<Real>(n-nn*rn) * (Real(1.0)/Real(rn));
+                    const int di = (ldir == 0), dj = (ldir == 1), dk = (ldir == 2);
+                    const int dlo = nn*rn - n, dhi = (nn+1)*rn - n;
+                    fine_arr(i,j,k,0) = (Real(1.0)-w) * fine_arr(i+di*dlo,j+dj*dlo,k+dk*dlo,0)
+                                      +           w  * fine_arr(i+di*dhi,j+dj*dhi,k+dk*dhi,0);
+                }
+            }
+        });
+    }
+
+    if (!m_loglaw || ldir == 2) { return; }
+
+    // Tiled in x and y only: each column's fill reads and writes the whole column
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(fine, TileNoZ()); mfi.isValid(); ++mfi)
+    {
+        Box const& fbx = mfi.validbox();
+        Array4<Real> const&       fine_arr = fine.array(mfi);
+        Array4<int const> const&  mask_arr = m_cf_mask->const_array(mfi);
+
+        // Log-law fill (erf.cf_loglaw_fill), lateral faces of a box that reaches the ground only.
+        // The coarse face value next to a wall is a mean of a log profile, but the linear fill
+        // above spreads it over the fine sub-faces with a slope that does not know the wall: the
+        // fine sub-face at the wall gets too much flow and, at a surface-layer bottom (where the
+        // slope is limited to about zero), the one above it too little. Share the flux F of the
+        // first coarse face above the wall among its fine sub-faces in proportion to the integral
+        // of ln(1 + z/z0) over the fluid part of each (cf_loglaw_weight), so a half-solid sub-face
+        // carries its fluid share too. F is the sum of the sub-face values the linear fill put
+        // there, the solid ones included, and the share returns F exactly, so the average down
+        // of the c/f faces gives back the coarse values (moving flux between coarse faces would
+        // drive a circulation in the coarse cells next to the fine box). The wall is the top of
+        // the solid stack at the bottom of the column (the solid fraction, averaged over the two
+        // cells of the face), or the bottom of the domain. A wall coarse face with no fluid
+        // sub-face (the two columns' walls differ by a coarse cell or more) keeps the linear fill.
+        // The option is set only around the set fills (ERF::set_cf_fill_options), so the relax
+        // band keeps the linear fill.
+        if (fbx.smallEnd(2) == m_fgeom.Domain().smallEnd(2))
+        {
+            const int di = (ldir == 0), dj = (ldir == 1);
+            const int rz = ratio[2];
+            const Real dzf = m_fgeom.CellSize(2);
+            const Real zlo = m_fgeom.ProbLo(2);
+            const Real z0  = m_loglaw_z0;
+            const int klo = fbx.smallEnd(2), khi = fbx.bigEnd(2);
+            const bool have_tb = (m_loglaw_tblank != nullptr);
+            if (have_tb) {
+                // the solid fraction is read with the face array's MFIter: same boxes and ranks
+                AMREX_ALWAYS_ASSERT(m_loglaw_tblank->DistributionMap() == fine.DistributionMap() &&
+                                    m_loglaw_tblank->boxArray().size() == fine.boxArray().size());
+            }
+            Array4<Real const> const tb = have_tb ? m_loglaw_tblank->const_array(mfi) : Array4<Real const>{};
+            Box colbx = mfi.tilebox(); colbx.setRange(2, klo);
+            ParallelFor(colbx, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept
             {
-                if (mask_arr(i,j,k) == mask_val) { // x-faces
-                    const int ii = coarsen(i,ratio[0]);
-                    if (i-ii*ratio[0] == 0) {
-                        interp_face_reg(i,j,k,ratio,fine_arr,0,crse_arr,slope_arr,ncomp,per_grown_domain,0);
-                    }
+                // the surface height of the face (the mean of its two columns; the neighbor
+                // column across the coarse/fine boundary is a ghost cell of the fine blanking,
+                // which holds the geometry there), and the wall cell: the first cell up the
+                // column whose face is not next to a fully solid cell, found in integer
+                // arithmetic so that a wall on a cell face does not round to the cell below
+                const Real zs = have_tb ? Real(0.5) * (cf_wall_height(tb,i,j,klo,khi,zlo,dzf) +
+                                                       cf_wall_height(tb,i-di,j-dj,klo,khi,zlo,dzf))
+                                        : zlo + dzf * static_cast<Real>(klo);
+                int kf = klo;
+                if (have_tb) {
+                    while (kf <= khi && cf_face_solid(tb,i,j,kf,di,dj,0)) { ++kf; }
+                }
+                const int kc0 = coarsen(kf, rz) * rz;
+                if (kc0 < klo || kc0 + rz - 1 > khi) { return; }
+                for (int kk = kc0; kk < kc0+rz; ++kk) {
+                    if (mask_arr(i,j,kk) != mask_val) { return; }
+                }
+                Real F = Real(0.0), W = Real(0.0);
+                for (int kk = kc0; kk < kc0+rz; ++kk) {
+                    F += fine_arr(i,j,kk,0);
+                    if (have_tb && cf_face_solid(tb,i,j,kk,di,dj,0)) { continue; }
+                    const Real zb = zlo + dzf * static_cast<Real>(kk);
+                    W += cf_loglaw_weight(zs, zb, dzf, z0);
+                }
+                if (W <= Real(0.0)) { return; }
+                // the solid sub-faces of the wall face carry nothing; the fluid ones share the
+                // whole flux of the coarse face
+                for (int kk = kc0; kk < kc0+rz; ++kk) {
+                    if (have_tb && cf_face_solid(tb,i,j,kk,di,dj,0)) { fine_arr(i,j,kk,0) = Real(0.0); continue; }
+                    const Real zb = zlo + dzf * static_cast<Real>(kk);
+                    fine_arr(i,j,kk,0) = F * cf_loglaw_weight(zs, zb, dzf, z0) / W;
                 }
             });
-
-            // Here do interpolation in the normal direction
-            //    using the fine values that have already been filled
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D_FLAG(RunOn::Gpu,fbx,i,j,k,
-            {
-                if (mask_arr(i,j,k) == mask_val) {
-                    const int ii = coarsen(i,ratio[0]);
-                    if (i-ii*ratio[0] != 0) {
-                        Real const w = static_cast<Real>(i-ii*ratio[0]) * (Real(1.0)/Real(ratio[0]));
-                        fine_arr(i,j,k,0) = (Real(1.0)-w) * fine_arr(ii*ratio[0],j,k,0) + w * fine_arr((ii+1)*ratio[0],j,k,0);
-                    }
-                }
-            });
-
         }
-        else if (fbx.type(1) == IndexType::NODE) // y-faces
-        {
-            // Here do interpolation in the tangential directions
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D_FLAG(RunOn::Gpu,fbx,i,j,k,
-            {
-                if (mask_arr(i,j,k) == mask_val) {
-                    const int jj = coarsen(j,ratio[1]);
-                    if (j-jj*ratio[1] == 0) {
-                        interp_face_reg(i,j,k,ratio,fine_arr,0,crse_arr,slope_arr,ncomp,per_grown_domain,1);
-                    }
-                }
-            });
-
-            // Here do interpolation in the normal direction
-            //    using the fine values that have already been filled
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D_FLAG(RunOn::Gpu,fbx,i,j,k,
-            {
-                if (mask_arr(i,j,k) == mask_val) {
-                    const int jj = coarsen(j,ratio[1]);
-                    if (j-jj*ratio[1] != 0) {
-                        Real const w = static_cast<Real>(j-jj*ratio[1]) * (Real(1.0)/Real(ratio[1]));
-                        fine_arr(i,j,k,0) = (Real(1.0)-w) * fine_arr(i,jj*ratio[1],k,0) + w * fine_arr(i,(jj+1)*ratio[1],k,0);
-                    }
-                }
-            });
-        }
-        else // z-faces
-        {
-            // Here do interpolation in the tangential directions
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D_FLAG(RunOn::Gpu,fbx,i,j,k,
-            {
-                if (mask_arr(i,j,k) == mask_val) {
-                    const int kk = coarsen(k,ratio[2]);
-                    if (k-kk*ratio[2] == 0) {
-                        interp_face_reg(i,j,k,ratio,fine_arr,0,crse_arr,slope_arr,1,per_grown_domain,2);
-                    }
-                }
-            });
-
-            // Here do interpolation in the normal direction
-            //    using the fine values that have already been filled
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D_FLAG(RunOn::Gpu,fbx,i,j,k,
-            {
-                if (mask_arr(i,j,k) == mask_val) {
-                    const int kk = coarsen(k,ratio[2]);
-                    if (k-kk*ratio[2] != 0) {
-                        Real const w = static_cast<Real>(k-kk*ratio[2]) * (Real(1.0)/Real(ratio[2]));
-                        fine_arr(i,j,k,0) = (Real(1.0)-w) * fine_arr(i,j,kk*ratio[2],0) + w * fine_arr(i,j,(kk+1)*ratio[2],0);
-                    }
-                }
-            });
-        } // IndexType::NODE
     } // MFiter
 }
 
+/**
+ * Interpolate coarse data to fine cell-centered data selected by the mask.
+ *
+ * @param[in,out] fine     fine-level data to fill
+ * @param[in]     crse     coarse-level data to interpolate from
+ * @param[in]     bcr      boundary-condition records used by the interpolater
+ * @param[in]     mask_val mask value selecting cells to fill
+ */
 void ERFFillPatcher::InterpCell (MultiFab& fine,
                                  MultiFab const& crse,
                                  Vector<BCRec> const& bcr,
@@ -371,8 +612,13 @@ void ERFFillPatcher::InterpCell (MultiFab& fine,
     IndexType m_ixt = fine.boxArray().ixType();
     Box const& cdomain = convert(m_cgeom.Domain(), m_ixt);
 
-    for (MFIter mfi(fine); mfi.isValid(); ++mfi) {
-        Box const& fbx = mfi.validbox();
+    // Each tile takes the slopes of the coarse cells under it; a slope depends on the coarse
+    //    data alone, so the coarse cells that two tiles share get the same one in both
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(fine, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        Box const& fbx = mfi.tilebox();
 
         Array4<Real> const&       fine_arr = fine.array(mfi);
         Array4<Real const> const& crse_arr = crse.const_array(mfi);

@@ -1,3 +1,419 @@
+#26.12
+    -- MOST inputs: erf.most.zref and erf.most.k_arr_in together now stop at start-up on
+       a constant-dz mesh and on a stretched mesh with immersed-forcing terrain, as they
+       already did on a terrain-fitted mesh; zref was used and k_arr_in dropped without a
+       message. (The EB surface layer does not read erf.most.k_arr_in.) No deck sets both. The messages of the reference
+       checks name the input to change (erf.most.zref, erf.most.k_arr_in,
+       erf.most.radius) (#5717)
+
+    -- Boundary planes on a refined level: the velocity normal to a plane-fed face
+       (x-velocity on an x face, y-velocity on a y face) is now rebuilt in each plane cell
+       from the plane value and centered slopes, so that its mean over the fine faces of a
+       plane cell is the plane value. It was interpolated linearly between plane cell
+       centers, whose mean over a plane cell differs from the plane value by the curvature
+       of the profile; the coarse level put the plane value back on its own face at every
+       step, and in anelastic runs the difference in volume flux left through the top of the
+       refined level as a mean vertical velocity that grew in time. New gtests of
+       BndryPlaneIndex and new tests BndryPlanes_AnelasticFineLevelInflowShear_XFace/_YFace.
+       Only runs with a refined level on a plane-fed inflow face change; level 0 and the
+       other components read from the planes do not
+
+    -- MOST on the low z face: a level whose boxes on the surface stop below the
+       reference given by erf.most.zref or erf.most.k_arr_in (averaging radius included)
+       now stops at start-up, naming the inputs. Before, the plane average skipped those
+       columns but still divided by them (a uniform theta of 300 K averaged to 150 K with
+       half the columns cut short), and the local, terrain-fitted and interpolated
+       averages, which read the column in the surface box, read above that box's ghost
+       cells. The plane average of a Cartesian reference reads any box, so with it a
+       higher box over the same columns still holds the reference (boxes chopped in z
+       keep working); with the other averages, boxes chopped in z below the reference now
+       stop too. Runs whose surface boxes hold the reference, which includes every run
+       with the default first cell, do not change (#5718)
+
+    -- MOST reference cell, the same rules on every mesh. The terrain-fitted path
+       (set_k_indices_T, which a stretched mesh without erf.terrain_type also takes) is
+       unchanged; set_k_indices_N, used on a constant-dz mesh and on a stretched mesh with
+       immersed-forcing terrain, now follows it. (1) Without erf.most.zref or
+       erf.most.k_arr_in, a refined level takes its own first cell. Before, every level
+       took the height of level 0's first cell center and the cell whose center lies at or
+       below it, so on a level with a cumulative wall-normal refinement ratio of 3, or of 4
+       and more, the mean wind and u* came from a cell above the wall-adjacent cell the
+       fluxes read, and the Moeng stress fell to a fraction of rho u*^2. (2) A given
+       erf.most.zref selects the cell that holds it (on a face, the cell nearer the wall).
+       Before, it was the cell whose center lies at or below it, a cell lower when
+       erf.most.zref is in the lower half of a cell other than the first, and an
+       erf.most.zref below the first cell center or above the last one aborted. (3) With
+       erf.most.k_arr_in the log law takes the height of each level's own reference cell,
+       not level 0's. (4) With erf.terrain_type = EB and no erf.most.zref, the default
+       height on a refined level is half of that level's dz, not level 0's. What changes:
+       through (1), runs without erf.most.zref or erf.most.k_arr_in with a surface_layer
+       wall, on refined levels that touch it with a cumulative wall-normal refinement
+       ratio of 3, or of 4 and more; through (2), runs that set erf.most.zref in the lower
+       half of a cell other than the first, on any level, or exactly on a face of a
+       stretched level whose stored face rounds just below it; through (3), refined levels
+       with vertical refinement in runs that set erf.most.k_arr_in; through (4), EB runs
+       with vertical refinement and no erf.most.zref. What does not: terrain-fitted meshes
+       (and stretched meshes without erf.terrain_type); level 0 without erf.most.zref; no
+       regression deck's reference cell changes. On a finely refined level the first cell
+       can be thin against the roughness: start-up stops if its center is not above
+       erf.most.z0, where the higher cell used before did not, and a first cell a few z0
+       thick sits low in the log layer; set erf.most.zref above the first cell there.
+       erf.most.radius > 0 now needs erf.most.zref on these meshes too, as on a
+       terrain-fitted mesh (it aborted before, on a less clear assertion), and
+       erf.most.k_arr_in with fewer entries than levels stops at start-up (it read past
+       the end of the list). The line "Reference height for MOST set to" is gone; "MOST
+       reference height at level" gives the height on each level (#5707)
+
+    -- Single precision: an embedded-boundary building map (the mapped building roof in
+       ERF_EBInit.cpp) no longer makes the whole bottom face of the domain an EB surface
+       where there is no building. Such points are put a small offset below the domain,
+       1e-4 of the smallest cell side, but AMReX's GeometryShop treats an implicit
+       function within 16 eps |grad f| (|prob_lo| + domain extent, summed over directions)
+       of zero as on the surface. In float that exceeds the offset (3.6e-4 m against 1e-4 m
+       for a 100 x 80 x 10 m domain of 1 m cells), so every bottom box was cut. The offset
+       is now at least 4x that roundoff. Double precision does not change: there the
+       roundoff floor stays below the old offset unless the domain is more than ~7e9 cells
+       across (#5711)
+
+    -- Single precision: a stretched grid solved from its first layer (erf.initial_dz
+       without erf.grid_stretching_ratio, and the geometric-stretch branch of the wrfinput
+       path) no longer aborts with "Newton iterations to determine the grid stretching
+       factor failed!". The solve asked for the column depth to 1e-4 m, but in float the
+       sum of the layers carries rounding of order nz * epsilon * z_top (0.35 m for 176
+       layers in 16.5 km), so no factor reached it. The solve now also stops when a Newton
+       step no longer changes the factor, and counts that as converged when the residual
+       is within that rounding; the top level is still set to z_top exactly. A grid
+       whose solve reached its tolerance before does not change, which includes every
+       double-precision grid that ran before (#5711)
+
+    -- The force-restore ground (erf.radiation.seb_enable with no land-surface model) now
+       takes the terrain's shadow and the slope (erf.topo_shading, erf.slope_rad), the
+       correction that already reaches SLM and Noah-MP. With TwoStream the ground's absorbed
+       direct beam is scaled by the correction's direct factor after each sweep; with RRTMGP
+       the ground keeps the corrected shortwave down. The sweep's heating and the diffuse
+       and longwave fluxes do not change. The two inputs need
+       erf.radiation.seb_use_radiation_fluxes = true; erf.if_building_shading is refused
+       with that ground, which immersed buildings shade through
+       erf.ibseb.two_stream_buildings. Before, RRTMGP refused the inputs with that ground
+       and TwoStream required SLM or Noah-MP. New test TwoStream_SEBTerrainShading. Runs
+       without the two inputs do not change (#5689)
+
+    -- Coupling to REMORA: with a moisture model, ERF now sends its near-surface relative
+       humidity when the driver exchanges atmospheric state (driver.atm2ocn_mode = state in
+       COASTER). It is the vapor pressure over the saturation value from
+       erf.saturation_method, as in the rel_humidity plot variable, limited to 0-1. REMORA
+       used its own humidity before, by default a constant 0.776, so the answers of these
+       runs change unless the REMORA deck sets its humidity. REMORA converts the relative
+       humidity back with the saturation formula of Buck (1981), so with the default Flatau
+       correlation its specific humidity is 0.44-0.51% above ERF's (-10 to 35 C, 1015 hPa).
+       Dry runs, and runs that exchange fluxes, do not change. Where the atmosphere has no
+       value for an ocean cell (outside ERF's grid, or REMORA land), ERF now sends -1, and
+       REMORA uses its own humidity (remora.air_humidity) there; ERF sent 0.776, REMORA's
+       default, which ignored a humidity set in the REMORA deck. This needs a REMORA that
+       replaces the -1 (#5690, #5701)
+
+    -- Two-stream force-restore soil, follow-ups to the audit of #5539-#5673. (1) With
+       erf.radiation.seb_moisture_c1_from_soil, snow and a canopy, the snow's sublimation
+       now returns to the surface soil water at the bare-soil share only, the share the
+       balance took from it; it returned in full, so the surface water gained water it had
+       not lost. The deep reservoir took the right water and changes only where the surface
+       layer fills and its runoff, now of less water, changes. New legs
+       veg_melt_on/veg_melt_off of TwoStream_SEBSoilC1. Runs without that combination do
+       not change. (2) With seb_moisture_c1_from_soil, seb_soil_type_from_file and rain,
+       seb_prognostic_q_max must be at or above the porosity of each map category with C1
+       that holds land columns; the run stops at start-up otherwise (new map legs of
+       TwoStream_SEBSoilC1). (3) The 2D
+       output seb_ground_heat_flux is -999 before a level's first update with
+       seb_prognostic_enable (it is not checkpointed; it held seb_grdflx_default there),
+       and on water columns, building footprints and levels whose balance does not run;
+       seb_surface_heat_capacity, seb_moisture_c1, seb_ground_evaporation_share and
+       seb_leaf_area_index are -999 on such levels too. (4) A restart with
+       seb_snow_ageing_enable = false from a checkpoint that holds the snow density and
+       albedo prints a NOTE that they are dropped. The docs now give C1 at the
+       wilting point with Noah-MP's wilting points and the single-precision limits of C1.
+       TwoStream_SEBSnow now expects -999 for seb_ground_heat_flux at step 0.
+
+    -- Noah-MP with a WRFInput nest that starts after level 0 (a later Times in
+       erf.nc_init_file_<lev>): the nest's land model now steps on the nest's own clock, once
+       every NOAH_TIMESTEP from the nest's start. It had compared the level-0 elapsed time with
+       its own step count, which starts at the nest's start, and so took a land step on every
+       call until it caught up. Sibling nests at a level that runs its own land model must now
+       have the same Times; the run stops at initialization otherwise. Runs whose nests start
+       with level 0 do not change
+
+    -- Anelastic runs with a refined level that touches an inflow face
+       (<face>.type = "Inflow"): the projection of the refined level now keeps the inflow
+       boundary value of the normal momentum on the fine faces of that domain face. The
+       coarse/fine fill it makes before the solve had replaced that value with the one
+       interpolated from the coarse level; the projection balanced the interpolated value and
+       the next fill put the boundary value back, which left the first fine cells beside the
+       face with a divergence. With an inflow that varies along the face (boundary planes
+       read with erf.input_bndry_planes) the divergence was 6e-3 1/s in the new tests
+       BndryPlanes_AnelasticFineLevelInflow_XFace and _YFace, and theta in those cells
+       drifted by tens of K in a 5 m over 10 m boundary-layer run. Such runs change; runs
+       whose refined levels do not touch an inflow face, runs with a uniform inflow, and
+       compressible runs do not
+
+    -- Boundary planes (erf.input_bndry_planes) with refined levels at a fresh start: the
+       first planes are now read as soon as the boundary conditions of level 0 are set, before
+       the first gridding. They were read after it, and a run that started from scratch with
+       amr.max_level > 0 stopped with a segmentation fault in
+       ReadBndryPlanes::interp_in_time, called from the fill that the tagging of level 0
+       makes. New test BndryPlanes_Ingest_RefinedLevel. Restarts and runs on one level read
+       the same planes as before and do not change
+
+    -- Terrain from wrfinput and met_em files: new erf.terrain_reconstruction = average,
+       exact or lim4 chooses how the nodal heights are built from the file's cell-centered
+       heights, and the default is now lim4, a fourth-order reconstruction from the cells
+       around each node, limited so that it adds no grid-scale sawtooth (#5531) and keeps
+       flat regions flat. exact is the previous default; set erf.terrain_reconstruction =
+       exact to get the previous answers. erf.avg_grid_faces_to_nodes = true still selects
+       average, with a warning. Metgrid runs now anchor the file's PSFC at HGT_M rather
+       than at ERF's ground, which changes runs with average or lim4 but not with exact.
+       A restart warns if the checkpoint's terrain was built with another method
+    -- Line, plane and station samplers: new erf.line_sampling_start_time,
+       erf.plane_sampling_start_time and erf.station_sampling_start_time (seconds of elapsed
+       time, default 0) give the time before which a sampler writes nothing, as
+       erf.bndry_output_start_time does for the boundary planes. The samples after the
+       start time are those of a run without it; a step that ends within a hundredth of a
+       step of the start time counts as ending at it, which now also holds for
+       erf.bndry_output_start_time. Runs without the inputs do not change
+
+    -- Two-stream force-restore soil: new erf.radiation.seb_soil_freezing_enable (default
+       false) lets the soil water freeze and melt, after Boone et al. (2000), Sec. 3a: an
+       ice content in the surface layer and one in the layer below, the latent heat of
+       fusion in T_s and T_deep, and the pore space the ice takes in the runoff, the
+       drainage and the soil-water factor. Initial ice from
+       erf.radiation.seb_soil_ice_sfc_default and seb_soil_ice_deep_default. Needs
+       erf.radiation.seb_deep_prognostic_enable. Six new 2D plotfile fields
+       (seb_soil_ice_sfc, seb_soil_ice_deep and four running totals). Runs without the
+       input do not change
+
+    -- Two-stream force-restore snow layer (erf.radiation.seb_snow_enable): snow that
+       sublimates now takes the latent heat of fusion from the surface as well,
+       T_s -= L_f E_n dt / C_s before the melt, so the surface loses L_s = L_v + L_f per unit
+       mass of sublimated snow. It took L_v only. Runs with the snow layer and an upward
+       latent heat flux over snow change (a cooler snow surface, less melt); runs without
+       the snow layer do not. New 2D plotfile field seb_ground_heat_flux: the heat the last
+       force-restore update conducted into the deep soil, C_s (2 pi / tau) (T_s - T_deep),
+       added to the balance's ground heat flux term
+
+    -- ERF no longer uses EKAT. RRTMGP's Kokkos now comes from the new Submodules/kokkos
+       submodule (Kokkos 5.1.0, the version EKAT bundled, so answers do not change), and
+       Submodules/ekat is gone; run git submodule update --init Submodules/kokkos after
+       pulling. GNU Make: EKAT_HOME, BUILD_EKAT and the other EKAT_* variables are now
+       ERF_KOKKOS_HOME, ERF_BUILD_KOKKOS and ERF_KOKKOS_* (a generic KOKKOS_HOME in the
+       environment is not read), the bundled install moves to
+       Submodules/kokkos/build/<config>, and a makefile or command line that still sets an
+       EKAT_* variable stops with an error. ERF_KOKKOS_HOME must point at a plain Kokkos
+       install. CMake: ERF_ENABLE_EKAT is gone (ERF_ENABLE_RRTMGP enables Kokkos), and
+       -DKokkos_ROOT selects an installed Kokkos instead of the submodule. RRTMGP no longer
+       links EKAT or spdlog. Build/GNU_Ekat is now Build/GNU_Kokkos
+
+    -- The EAMxx SHOC is removed; native SHOC (erf.pbl_type = NATIVE_SHOC) is the only
+       SHOC. erf.pbl_type = SHOC, which used to select the EAMxx SHOC, now selects native
+       SHOC and warns that its meaning changed. erf.pbl_type = EAMXX_SHOC, the EAMxx-only
+       inputs erf.shoc.apply_tms and erf.shoc.check_flux_state, and the build options
+       ERF_ENABLE_EAMXX_SHOC, ERF_ENABLE_SHOC, USE_EAMXX_SHOC and USE_SHOC now stop with an
+       error. ERF no longer needs the external E3SM sources (Build/GNU_Ekat/eamxx_clone.sh
+       and the SHOC build scripts are gone); EKAT stays, for RRTMGP. The Spack recipe keeps
+       +eamxx_shoc for ERF 26.09 to 26.11 only
+
+    -- With several input soundings (erf.input_sounding_file and erf.input_sounding_time),
+       the base state, the initial state and the surface layer's surface temperature and
+       moisture come from the first sounding. They came from the surface line of the last
+       file, combined with the profiles of the first. Every sounding must now have the
+       surface pressure of the first; their surface theta and qv may differ and are used
+       as nudging targets. A run that reads the soundings stops if the files and times do
+       not pair up one to one, or if the times do not increase; it used to drop the extra
+       files or times without a word. erf.most.pot_surf_temp and erf.most.surf_moist are checked against the first
+       sounding only (#5152)
+
+    -- The YSU PBL-height floor is the top face of the first fluid cell (at least 10 m)
+       on every mesh type. Terrain-fitted and stretched meshes keep their answers at the
+       default inputs. On constant-dz meshes the floor moves from dz/2 to dz, so pblh and
+       the terms that scale with it change in columns that sit on the floor.
+       erf.enable_ysu_terrain_pblh_floor is removed; a deck that sets it stops (#5254)
+
+    -- The MRF PBL-height floor is the same as the YSU one: the top face of the first fluid
+       cell (at least 10 m) on every mesh type. It was the first cell center (at least
+       10 m). pblh and the turbulent length scale change in MRF columns that sit on the
+       floor, and in their neighbours with erf.enable_pblh_smoothing. The other fields
+       change there when the surface heat flux is not zero. Readers of the stored pblh
+       (erf.ibseb.z_i_mode = pblh, the depth of the nest perturbations) see the new
+       value. Decks with a first cell of 10 m or less keep their answers (#5258)
+
+    -- WRF nests at level 2 and above are placed relative to the whole parent file, not to
+       the parent's ERF region, so a deck with three or more levels that crops level 1 and
+       was tuned to the old placement now refines a different region (#4992). Such a nest
+       must fit inside the cropped parent region (ERF aborts otherwise), and a nest that
+       starts above the bottom of the domain now takes the file's layers at their own
+       heights (#4995)
+
+    -- Two-stream radiation sees the immersed-boundary buildings: no heating in solid
+       cells, the ground under a footprint held, the shaded ground without the direct
+       beam. On by default with erf.ibseb.enable; erf.ibseb.two_stream_buildings = false
+       keeps the previous answers (#5004)
+
+    -- Structure models are told the level's step, the stop time, max_step and whether a
+       level is fully compressible at initialize(), and get a finalize() call at the end
+       of the run. StructureStep::dt is now double: in single precision, out-of-tree
+       models that pass it where a Real is expected (e.g. std::min(Real, step.dt)) need
+       a static_cast<amrex::Real>, and plug-ins must be rebuilt (#5085)
+
+    -- The surface layer stores and interpolates SST/TSK in K, then converts them to
+       potential temperature with current local model surface pressure (#5123). Checkpoints
+       use surface_temperature_contract 2; older potential-temperature arrays are migrated
+       using checkpoint init provenance. WRFInput migration reads local PSFC regions, with
+       parent pressure filling fine-level gaps. Fine-level migration is approximate where
+       RemakeLevel may have replaced values with parent-interpolated potential temperature:
+       checkpoints do not record per-cell source provenance, and pressure conversion does
+       not commute with spatial interpolation. Metgrid version-1 migration uses diagnosed
+       ground pressure on ground-touching boxes and parent ground pressure for aloft-only
+       boxes; the original input pressure is unavailable. These limits are reported on
+       restart. Markerless Metgrid checkpoints remain supported, unused placeholders are
+       preserved, and invalid active values fail with a diagnostic.
+
+    -- There is now one YSU PBL scheme: erf.pbl_type = YSU selects the scheme formerly
+       called YSUNew, and the original YSU, which was incomplete (it aborted in unstable
+       conditions), has been removed. A run that set erf.pbl_type = YSU gets different
+       answers. YSUNew is still accepted, with a deprecation warning, for erf.pbl_type and
+       erf.most.pblh_calc, and gives the same answers as before. erf.pbl_ysu_force_over_water
+       and erf.pbl_ysu_unst_Ribcr, which only the original YSU read, now abort if set.
+       With YSU a static refinement box must now span the whole column, as with the other
+       PBL schemes: a YSUNew run whose refinement boxes did not, which was allowed before,
+       now aborts.
+
+    -- erf.most.pblh_calc = YSU or MRF now aborts unless erf.pbl_type is the same scheme
+       on every level. Those PBL heights come from the PBL scheme, so with any other
+       erf.pbl_type the height kept its initial bogus value.
+
+    -- New inputs erf.radiation.seb_albedo_from_file and erf.radiation.seb_emissivity_from_file
+       (default false) take the ground albedo and emissivity of the two-stream surface energy
+       balance per column from the wrfinput file (ALBBCK, else ALBEDO; EMISS). EMISS joins
+       the wrfinput surface fields: every run that holds those fields now reads it when the
+       file has it and writes it to the checkpoint (WRFSfc_EMISS), also with both inputs
+       off. An executable built before this change does not know that entry: reading such a
+       checkpoint, it prints a warning and drops the surface fields of that checkpoint.
+       Checkpoints written before this change are read as before.
+
+    -- New inputs erf.radiation.seb_soil_type_from_file and
+       erf.radiation.seb_vegetation_type_from_file (default false) take the soil and
+       vegetation category of each land column of the two-stream surface energy balance from
+       the wrfinput file (ISLTYP, IVGTYP). A vegetation category now has vegetation when its
+       leaf area is above zero in some month; it was its roughness Z0MVT. So
+       erf.radiation.seb_vegetation_type = 13 (urban) or 20 (barren tundra) now stops at
+       start-up; those categories are bare, as 15, 16 and 17 already were. With a vegetation
+       type, the checkpoint now holds the downward shortwave the canopy resistance reads
+       (TwoStream_SWDown), so a restart continues bit for bit; it did not since #4197. A
+       checkpoint written before this change restarts with a note (#5417)
+
+    -- New value erf.most.roughness_type_land = vegetation_table (default constant): each land
+       column of the surface layer takes the roughness of its land-use category from Noah-MP's
+       table, seb_vegetation_fraction * Z0MVT + (1 - seb_vegetation_fraction) * Z0SOIL with
+       vegetation, Z0MVT for 13 and 20, Z0SOIL for 15, 16 and 17. It needs TwoStream radiation
+       and erf.radiation.seb_vegetation_type_from_file = true, and stops with
+       erf.most.roughness_file_name. Water columns keep the sea roughness; with
+       erf.most.roughness_type_sea = constant, erf.most.z0 sets it and must be given (it is
+       refused with any other sea roughness) (#5422)
+
+    -- erf.most.roughness_type_sea = constant now runs: a water column keeps the one domain
+       roughness and takes the land formulas for momentum and heat. The value was accepted
+       when read but stopped every moeng or rotate run without EB terrain at the first step,
+       all-land runs included, with "Unknown value for rough_type_sea" (#5422)
+
+    -- With TwoStream radiation and erf.radiation.seb_prognostic_enable, a refined level whose
+       boxes do not span the domain in z but all start on the ground now runs its ground
+       balance. It forms its net shortwave and longwave from its parent's downwelling beam,
+       diffuse and longwave at the ground and its own albedo, emissivity and skin; the skin,
+       soil moisture and rain evolve there, erf.radiation.seb_surface_layer_uses_skin couples
+       to it, and its state is averaged down. Such a level used to keep the surface it was
+       built with. A nest aloft, or one under erf.ibseb.two_stream_buildings or with a land-surface model,
+       is unchanged.
+       Answers change for runs with such a nest (TwoStream_PrognosticSEBShallowNest)
+
+    -- The force-restore snow layer (erf.radiation.seb_snow_enable) now runs with
+       erf.radiation.seb_vegetation_type, which used to stop the run at start-up. The snow
+       covers the canopy as it covers the ground (Douville et al. 1995, Eq. 8). New
+       erf.radiation.seb_snow_roughness (default false) moves the land roughness length of
+       the zlo surface layer toward that of snow (their Eqs. 9-10), the length
+       erf.radiation.seb_snow_roughness_length_m (default 0.001 m). Answers do not change
+       without the new input
+
+    -- The force-restore surface energy balance moves out of the two-stream radiation model
+       into its own class, ForceRestoreLand (Source/LandSurfaceModel/ForceRestore). It holds
+       the skin and soil state, hydrology, snow, surface maps, diagnostics and checkpoint;
+       the two-stream model supplies its radiative forcing. The erf.radiation.seb_* inputs,
+       the TwoStream_* checkpoint files and the plotfile names are unchanged, and answers
+       do not change. Aborts for a non-finite skin, soil or surface-map value now start with
+       ForceRestoreLand: instead of TwoStreamRadiation:
+
+    -- RRTMGP can drive the force-restore surface energy balance: erf.radiation_model =
+       RRTMGP with erf.radiation.seb_enable. The ground keeps the shortwave and longwave
+       down of each RRTMGP call and forms (1 - albedo) SW_down and
+       emissivity (LW_down - sigma T_s^4) with its current skin at every step; it is
+       RRTMGP's lower boundary, and the held fluxes are checkpointed (RRTMGP_Land_Down).
+       New 2D outputs seb_sw_down and seb_lw_down. Two-stream runs, and RRTMGP runs without
+       seb_enable, seb_diagnostic_enable or seb_prognostic_enable, do not change. RRTMGP decks
+       that set one of these switches used to ignore them; they now run the ground, which
+       changes their answers. With the ground, RRTMGP stops the run when
+       seb_use_radiation_fluxes is false, erf.rad_t_sfc is missing, or a land-surface, urban or
+       surface model or the topographic correction is selected.
+
+#26.11
+    -- Implicit diffusion for all moist scalars (#4936)
+
+    -- Anelastic interpolate omega/ (m_x * m_y) bug fix (#4922)
+
+    -- Include map factors in CFL estimate (#4880)
+
+    -- Variable beta implicit vertical solve (#4377)
+
+    -- Terrain diffusion rotation bug fix (#4231)
+
+    -- SLM model added (#4095)
+
+#26.09
+    -- Surface Layer restart w/ input_sounding fix (#3956)
+
+    -- Dynamic AMR fixes (#3947)
+
+    -- MetGrid nodal reconstruction pathway (#3926)
+
+    -- Fix base state w/ wrfinput (#3800)
+
+    -- Remove base state from vertical implicit solver (#3881)
+
+    -- WSM6/WDM6 micro models added (#3872,3896)
+
+    -- Terrain aware CFL calculation (#3824)
+
+    -- Fixes for various bugs (#3811-3854)
+
+#26.06
+    -- LSM + PBL coupling (#3246)
+
+    -- Substep ERF with NOAH-MP (#3258)
+
+    -- WSM6 model (#3247)
+
+    -- BDY vertical interpolation (#3226)
+
+    -- FOEXTRAP scalars with SL BC (#3240)
+
+    -- RRTMGP chunking and nvar parse (#3224,3278)
+
+#26.05
+    -- Progress towards data assimilation (#3142)
+
+    -- Noah-MP fixes (#3147, 2946)
+
+    -- RRTMGP memory reduction (#3132)
+
+    -- SDM refactor (#3114, 3082)
+
+    -- WSM6 start (#3101)
+
 #26.04
     -- Moving Terrain substep fixes (#3083)
     

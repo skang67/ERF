@@ -43,6 +43,38 @@ VPATH_LOCATIONS   += $(ERF_HOME)/Source/Tools
 INCLUDE_LOCATIONS += $(ERF_HOME)/Source/IO
 VPATH_LOCATIONS   += $(ERF_HOME)/Source/IO
 
+# ERF_NCPlotFile.{H,cpp} need ERF_Constants.H and ERF_DataStruct.H (and the
+# structs the latter pulls in)
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source
+VPATH_LOCATIONS   += $(ERF_HOME)/Source
+
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/DataStructs
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/DataStructs
+
+# ERF_DataStruct.H pulls in ERF_RadStruct.H, which includes
+# ERF_NoahMPSoilTable.H, ERF_NoahMPVegetationTable.H and
+# ERF_SimplifiedSEB.H (Source/LandSurfaceModel/ForceRestore) and, through the
+# last, ERF_MicrophysicsConstants.H
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/LandSurfaceModel/ForceRestore
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/LandSurfaceModel/ForceRestore
+
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/Microphysics
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/Microphysics
+
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/PBL
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/PBL
+
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/Utils
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/Utils
+
+# ERF_TurbStruct.H checks erf.Rt_min against the bounds in ERF_RANSClosure.H
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/Diffusion
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/Diffusion
+
+# ERF_DataStruct.H includes ERF_MOSTUtils.H (since #4973)
+INCLUDE_LOCATIONS += $(ERF_HOME)/Source/BoundaryConditions
+VPATH_LOCATIONS   += $(ERF_HOME)/Source/BoundaryConditions
+
 include $(AMREX_HOME)/Src/Base/Make.package
 INCLUDE_LOCATIONS += $(AMREX_HOME)/Src/Base
 

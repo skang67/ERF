@@ -10,5 +10,6 @@ Use these pages for concrete module sets, build commands, and scheduler examples
    :maxdepth: 1
 
    Perlmutter (NERSC) <perlmutter_build_run>
-   Kestrel (NREL) <kestrel_build_run>
+   Kestrel (NLR) <kestrel_build_run>
    Aurora (ALCF) <aurora_build_run>
+   Facility APIs (NERSC, ALCF) <FacilityAPIs>

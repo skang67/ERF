@@ -1,0 +1,151 @@
+name: CancelStaleCI
+
+# Cancels unfinished CI runs for closed or superseded PRs via workflow_run.
+
+on:
+  workflow_run:
+    workflows: [PostPR, PRSync]
+    types:
+      - requested
+
+permissions:
+  contents: read
+
+jobs:
+  CancelStaleCI:
+    name: Cancel stale CI runs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Cancel runs this PR no longer needs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const trigger = context.payload.workflow_run;
+            const isClose = trigger.name === 'PostPR';
+
+            if (!trigger.head_repository) {
+              core.warning('Triggering run has no head repository; not cancelling anything.');
+              return;
+            }
+
+            const sourceRepoId = trigger.head_repository.id;
+            const sourceOwner  = trigger.head_repository.owner.login;
+            const branch       = trigger.head_branch;
+            const triggerSha   = trigger.head_sha;
+            const cutoff       = new Date(trigger.created_at);
+
+            if (isClose) {
+              // Stand down if the PR was reopened or the branch reused.
+              const prs = await github.paginate(github.rest.pulls.list, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                head: `${sourceOwner}:${branch}`,
+                per_page: 100,
+              });
+              if (prs.some(pr => pr.head.repo && pr.head.repo.id === sourceRepoId)) {
+                core.info(`A PR from ${sourceOwner}:${branch} is open again; not cancelling anything.`);
+                return;
+              }
+              core.info(`PR closed -- cancelling unfinished runs for ${sourceOwner}:${branch} older than this event`);
+            } else {
+              core.info(`New commit ${triggerSha} on ${sourceOwner}:${branch} -- cancelling older unfinished runs`);
+            }
+
+            // Only PR CI workflows may be cancelled; add new ones here.
+            const allowedPaths = new Set([
+              '.github/workflows/ci.yml',
+              '.github/workflows/cuda-ci.yml',
+              '.github/workflows/docs.yml',
+              '.github/workflows/gcc-rrtmgp.yml',
+              '.github/workflows/gcc.yml',
+              '.github/workflows/hip.yml',
+              '.github/workflows/lint.yml',
+              '.github/workflows/macos.yml',
+              '.github/workflows/parent-project.yml',
+              '.github/workflows/style.yml',
+              '.github/workflows/sycl.yml',
+              '.github/workflows/windows.yml',
+            ]);
+
+            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              branch,
+              per_page: 100,
+            });
+
+            const stale = runs.filter(run =>
+              run.event === 'pull_request'
+              && run.head_repository && run.head_repository.id === sourceRepoId
+              && run.head_branch === branch
+              && allowedPaths.has(run.path)
+              && run.status !== 'completed'
+              && new Date(run.created_at) <= cutoff
+              && (isClose || run.head_sha !== triggerSha)
+            );
+
+            if (stale.length === 0) {
+              core.info('Nothing to cancel.');
+              return;
+            }
+
+            let failures = 0;
+            const cancelled = [];
+            for (const run of stale) {
+              try {
+                await github.rest.actions.cancelWorkflowRun({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  run_id: run.id,
+                });
+                core.info(`Cancelled run ${run.id} (${run.path} @ ${run.head_sha})`);
+                cancelled.push(run);
+              } catch (error) {
+                if (error.status === 409) {
+                  core.info(`Run ${run.id} already finished`);
+                } else {
+                  core.warning(`Could not cancel run ${run.id}: ${error.message}`);
+                  failures++;
+                }
+              }
+            }
+
+            // Force-cancel runs still stuck in queued after 60s.
+            if (cancelled.length > 0) {
+              await new Promise(resolve => setTimeout(resolve, 60000));
+              for (const run of cancelled) {
+                try {
+                  const { data: current } = await github.rest.actions.getWorkflowRun({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    run_id: run.id,
+                  });
+                  if (current.status === 'completed') {
+                    continue;
+                  }
+                  await github.request('POST /repos/{owner}/{repo}/actions/runs/{run_id}/force-cancel', {
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    run_id: run.id,
+                  });
+                  core.info(`Force-cancelled run ${run.id} (${run.path})`);
+                } catch (error) {
+                  if (error.status === 409) {
+                    core.info(`Run ${run.id} finished before force-cancel`);
+                  } else {
+                    core.warning(`Could not force-cancel run ${run.id}: ${error.message}`);
+                    failures++;
+                  }
+                }
+              }
+            }
+
+            if (failures > 0) {
+              core.setFailed(`${failures} run(s) could not be cancelled`);
+            }

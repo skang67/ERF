@@ -4,7 +4,7 @@
  */
 
 #include <ERF.H>
-#include <ERF_Constants.H>
+#include <ERF_NumericalConstants.H>
 #include <ERF_TileNoZ.H>
 #include <ERF_ProbCommon.H>
 
@@ -42,18 +42,60 @@ ERF::init_custom (int lev)
     yvel_pert.setVal(0.);
     zvel_pert.setVal(0.);
 
-    // If the initial condition needs to have spatially correlated perturbations superimposed onto
-    // the base state, then populate the "pert" multifabs with random perturbations,
-    // and then apply a Gaussian smoothing to make the perturbations spatially correlated
-    if(solverChoice.is_init_with_correlated_pert) {
-        create_random_perturbations(lev, cons_pert, xvel_pert, yvel_pert, zvel_pert);
-        apply_gaussian_smoothing_to_perturbations(lev, cons_pert, xvel_pert, yvel_pert, zvel_pert);
+    //
+    // The height of the ground under every column, for the problems that measure depths
+    //    (e.g. prob.pert_ref_height) from it: z_phys_nd at the nodes of the bottom face, over the
+    //    planar footprint of each box of this level.  A box that does not reach the ground (the
+    //    grids are split in z) takes it from the box below it.  Where no box of this level
+    //    reaches the ground (a refined region aloft) it is the bottom of the domain.  Under EB,
+    //    z_cc is measured from the EB surface, so the ground is at zero there.
+    //
+    const BoxArray& ba = lev_new[Vars::cons].boxArray();
+    const DistributionMapping& dm = lev_new[Vars::cons].DistributionMap();
+    const int klo = geom[lev].Domain().smallEnd(2);
+
+    BoxList bl_sfc(IndexType::TheNodeType());
+    BoxList bl_gnd(IndexType::TheNodeType());
+    Vector<int> pmap_gnd;
+    Vector<int> ib_gnd;
+    for (int ib = 0; ib < ba.size(); ++ib) {
+        Box b = amrex::surroundingNodes(ba[ib]);
+        b.setRange(2, klo);
+        bl_sfc.push_back(b);
+        if (ba[ib].smallEnd(2) == klo) {
+            bl_gnd.push_back(b);
+            pmap_gnd.push_back(dm[ib]);
+            ib_gnd.push_back(ib);
+        }
     }
+
+    MultiFab z_sfc_loc(BoxArray(std::move(bl_sfc)), dm, 1, 0);
+    if (solverChoice.terrain_type == TerrainType::EB) {
+        z_sfc_loc.setVal(zero);
+    } else {
+        z_sfc_loc.setVal(zlevels_stag[lev][0]);
+        if (!bl_gnd.isEmpty()) {
+            MultiFab z_gnd(BoxArray(std::move(bl_gnd)), DistributionMapping(std::move(pmap_gnd)), 1, 0);
+            for (MFIter mfi(z_gnd); mfi.isValid(); ++mfi) {
+                const Array4<Real const> z_nd = z_phys_nd[lev]->const_array(ib_gnd[mfi.index()]);
+                const Array4<Real      > zg   = z_gnd.array(mfi);
+                ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                {
+                    zg(i,j,k) = z_nd(i,j,k);
+                });
+            }
+            z_sfc_loc.ParallelCopy(z_gnd);
+        }
+    }
+
+    // The file of a CustomBinary run gives the whole state, so no problem perturbation is
+    //    added to it (and erf.prob_name is not needed); the rest of this routine still applies
+    const bool add_problem_pert = (solverChoice.init_type != InitType::CustomBinary);
 
 #ifdef _OPENMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
-    for (MFIter mfi(lev_new[Vars::cons], TileNoZ()); mfi.isValid(); ++mfi)
+    for (MFIter mfi(lev_new[Vars::cons], TileNoZ()); add_problem_pert && mfi.isValid(); ++mfi)
     {
         const Box &bx  = mfi.tilebox();
         const Box &xbx = mfi.tilebox(IntVect(1,0,0));
@@ -68,6 +110,7 @@ ERF::init_custom (int lev)
         Array4<Real const> cons_arr = lev_new[Vars::cons].const_array(mfi);
         Array4<Real const> z_nd_arr = (z_phys_nd[lev]) ? z_phys_nd[lev]->const_array(mfi) : Array4<Real const>{};
         Array4<Real const> z_cc_arr = (z_phys_cc[lev]) ? z_phys_cc[lev]->const_array(mfi) : Array4<Real const>{};
+        Array4<Real const> z_sfc_arr = z_sfc_loc.const_array(mfi.index());
 
         // Here we arbitrarily choose the x-oriented map factor -- this should be generalized
         Array4<Real const> mf_m     = mapfac[lev][MapFacType::m_x]->const_array(mfi);
@@ -78,11 +121,11 @@ ERF::init_custom (int lev)
         Array4<Real> p_hse_arr = p_hse.array(mfi);
 
         prob->init_custom_pert(bx, cons_arr, cons_pert_arr,
-                               r_hse_arr, p_hse_arr, z_nd_arr, z_cc_arr,
+                               r_hse_arr, p_hse_arr, z_nd_arr, z_cc_arr, z_sfc_arr,
                                geom[lev].data(), mf_m, solverChoice, lev);
         prob->init_custom_pert_vels(xbx, ybx, zbx,
                                     xvel_pert_arr, yvel_pert_arr, zvel_pert_arr,
-                                    z_nd_arr, geom[lev].data(), mf_u, mf_v,
+                                    z_nd_arr, z_sfc_arr, geom[lev].data(), mf_u, mf_v,
                                     solverChoice, lev);
 
         // Zero out perturbations in covered cells in EB
@@ -96,7 +139,7 @@ ERF::init_custom (int lev)
             ParallelFor(bx,
             [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 if (c_cellflg(i,j,k).isCovered()) {
-                    cons_pert_arr(i,j,k) = 0.0;
+                    cons_pert_arr(i,j,k,RhoTheta_comp) = 0.0;
                 }
             });
 
@@ -120,6 +163,7 @@ ERF::init_custom (int lev)
 
     } //mfi
 
+
     // Add problem-specific perturbation to background flow if not doing anelastic with fixed-in-time density
     if (!solverChoice.fixed_density[lev]) {
         MultiFab::Add(lev_new[Vars::cons], cons_pert, Rho_comp,      Rho_comp,             1, cons_pert.nGrow());
@@ -127,8 +171,11 @@ ERF::init_custom (int lev)
     MultiFab::Add(lev_new[Vars::cons], cons_pert, RhoTheta_comp, RhoTheta_comp,        1, cons_pert.nGrow());
     MultiFab::Add(lev_new[Vars::cons], cons_pert, RhoScalar_comp,RhoScalar_comp,NSCALARS, cons_pert.nGrow());
 
-    // RhoKE is relevant if using Deardorff with LES, k-equation for RANS, or MYNN with PBL
+    // RhoKE is relevant if using Deardorff with LES, k-equation for RANS, MYJ, SHOC, MYNN2.5 or MYNN-EDMF
+    // Here we initialize TKE to the tke_min value and then add problem-specific perturbations
     if (solverChoice.turbChoice[lev].use_tke) {
+        lev_new[Vars::cons].setVal(solverChoice.turbChoice[lev].tke_min, RhoKE_comp, 1);
+        MultiFab::Multiply(lev_new[Vars::cons],lev_new[Vars::cons],Rho_comp,RhoKE_comp,1,lev_new[Vars::cons].nGrowVect());
         MultiFab::Add(lev_new[Vars::cons], cons_pert, RhoKE_comp,    RhoKE_comp,    1, cons_pert.nGrow());
     }
 
@@ -143,111 +190,68 @@ ERF::init_custom (int lev)
     // Should we initialize the velocities from a checkpoint file?
     static std::string init_vels_from_checkpoint;
     ParmParse pp("erf");
-    if (pp.query("init_vels_from_checkpoint",init_vels_from_checkpoint)) {
+    if (pp.queryAdd("init_vels_from_checkpoint",init_vels_from_checkpoint)) {
         ReadVelsOnlyFromCheckpointFile(lev,init_vels_from_checkpoint);
     } else {
         MultiFab::Add(lev_new[Vars::xvel], xvel_pert, 0,             0,             1, xvel_pert.nGrowVect());
         MultiFab::Add(lev_new[Vars::yvel], yvel_pert, 0,             0,             1, yvel_pert.nGrowVect());
         MultiFab::Add(lev_new[Vars::zvel], zvel_pert, 0,             0,             1, zvel_pert.nGrowVect());
     }
-}
 
-void
-ERF::create_random_perturbations(const int lev,
-                                 MultiFab& cons_pert,
-                                 MultiFab& xvel_pert,
-                                 MultiFab& yvel_pert,
-                                 MultiFab& zvel_pert)
-{
-    ignore_unused(cons_pert);
-    ignore_unused(yvel_pert);
-    ignore_unused(zvel_pert);
+    // If initializing for ensemble simluations, then
+    // 1. Create cell-centered random perturbations
+    // 2. Create cell-centered spatially correlated perturbations
+    // 3. Read in the coarse background state from the coarse data file,
+    //    interpolate the state data onto the current mesh, and
+    //    add the perturbations to the background state and then populate the "pert variables
 
-    auto& lev_new = vars_new[lev];
-    for (MFIter mfi(lev_new[Vars::cons], TileNoZ()); mfi.isValid(); ++mfi) {
-        const auto &xvel_pert_arr = xvel_pert.array(mfi);
-        const Box &xbx = mfi.tilebox(IntVect(1,0,0));
-        ParallelForRNG(xbx, [=] AMREX_GPU_DEVICE(int i, int j, int k, const amrex::RandomEngine& engine) noexcept
-        {
-            xvel_pert_arr(i, j, k) = amrex::Random(engine);
-        });
+    if(solverChoice.is_init_for_ensemble) {
+        Vector<std::string> varnames = {"density","theta", "x_velocity","y_velocity","z_velocity", "qv", "qc", "qrain"};
+        MultiFab mf_cc_pert;
+        create_random_perturbations(lev, mf_cc_pert);
+        //WriteSingleLevelPlotfile("plt_pert_correlated_gaussian", mf_cc_pert, varnames, geom[lev], zero, 0);
+        apply_gaussian_smoothing_to_perturbations(lev, mf_cc_pert);
+        //WriteSingleLevelPlotfile("plt_pert_correlated_gaussian", mf_cc_pert, varnames, geom[lev], zero, 0);
+        create_background_state_for_ensemble(lev, mf_cc_pert, lev_new[Vars::cons], lev_new[Vars::xvel], lev_new[Vars::yvel], lev_new[Vars::zvel]);
     }
 }
 
+/**
+ * Make the initial state of a pseudo-incompressible level satisfy rho theta = rho0 theta0,
+ * the state in which the pressure equals the base-state pressure p0 and which the constraint
+ * div(rho0 theta0 u) = 0 maintains: rho is set to rho0 theta0 / theta at each cell, with theta
+ * = (rho theta) / rho, and every other conserved variable is rescaled with rho so that the
+ * mixing ratios (theta, scalars, moisture, ...) are unchanged.  Applied on the valid and ghost
+ * cells, which hold the state and its boundary values pointwise.
+ *
+ * @param lev Level index
+ */
 void
-ERF::apply_gaussian_smoothing_to_perturbations(const int lev,
-                                               MultiFab& cons_pert,
-                                               MultiFab& xvel_pert,
-                                               MultiFab& yvel_pert,
-                                               MultiFab& zvel_pert)
+ERF::make_pseudo_incompressible_initial_state (int lev)
 {
-    ignore_unused(cons_pert);
-    ignore_unused(yvel_pert);
-    ignore_unused(zvel_pert);
+    BL_PROFILE("ERF::make_pseudo_incompressible_initial_state()");
+    MultiFab& cons = vars_new[lev][Vars::cons];
+    const int ncomp = cons.nComp();
+    const IntVect ng = amrex::min(cons.nGrowVect(), base_state[lev].nGrowVect());
 
-    const Geometry& gm = geom[lev];
-    const Real dx = gm.CellSize(0);
-    const Real dy = gm.CellSize(1);
-
-    const Real dmesh = std::min(dx, dy);
-    // ---- User choices ----
-    const Real sigma = solverChoice.pert_correlated_radius; // e.g. 2 km correlation length
-    const int  r     = static_cast<int>(three * sigma / dmesh);  // stencil radius
-
-    // ---- Precompute Gaussian weights on host ----
-    const int wsize = 2*r + 1;
-    Vector<Real> w_host(wsize * wsize);
-
-    Real Z = zero;
-    for (int m = -r; m <= r; ++m) {
-        for (int n = -r; n <= r; ++n) {
-            Real val = std::exp(-(m*m*dx*dx + n*n*dy*dy)/(two*sigma*sigma));
-            w_host[(m+r)*wsize + (n+r)] = val;
-            Z += val;
-        }
-    }
-    for (auto& v : w_host) {
-        v = v/Z;
-    }
-
-    Gpu::DeviceVector<Real> w_dev;
-    w_dev.resize(w_host.size());
-    Gpu::copy(Gpu::hostToDevice, w_host.begin(), w_host.end(), w_dev.begin());
-
-    Real const* w = w_dev.data();
-
-    // one Define ngrow_big using the actual dimension macro
-    IntVect ngrow_big(AMREX_D_DECL(r, r, 0));
-
-    // two Create the copy
-    MultiFab xvel_pert_copy(xvel_pert.boxArray(),
-                        xvel_pert.DistributionMap(),
-                        1, ngrow_big);
-    //MultiFab::Copy(xvel_pert_copy, xvel_pert, 0, 0, 1, 0);
-
-    // three Use the built-in copy that includes ghost cell logic
-    // Copy(dst, src, src_comp, dst_comp, num_comp, ngrow)
-    // Setting ngrow to 0 ensures we only take valid data from the original
-    xvel_pert_copy.ParallelCopy(xvel_pert, 0, 0, 1, IntVect(0), ngrow_big, gm.periodicity());
-
-    for (MFIter mfi(xvel_pert, TileNoZ()); mfi.isValid(); ++mfi)
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(cons, TilingIfNotGPU()); mfi.isValid(); ++mfi)
     {
-        const Box& tbx = mfi.tilebox();
-
-        auto const& in  = xvel_pert_copy.array(mfi);
-        auto const& out = xvel_pert.array(mfi);
-
-        ParallelFor(tbx,
-        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        const Box& bx = mfi.growntilebox(ng);
+        const Array4<Real      >& s  = cons.array(mfi);
+        const Array4<Real const>& b0 = base_state[lev].const_array(mfi);
+        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            Real sum = zero;
-            for (int m = -r; m <= r; ++m) {
-                for (int n = -r; n <= r; ++n) {
-                    Real wij = w[(m+r)*wsize + (n+r)];
-                    sum += wij * in(i+m, j+n, k);
-                }
+            const Real rho = s(i,j,k,Rho_comp);
+            if (rho <= zero) { return; }
+            const Real rho_new = b0(i,j,k,BaseState::r0_comp) * b0(i,j,k,BaseState::th0_comp)
+                               * rho / s(i,j,k,RhoTheta_comp);
+            const Real fac = rho_new / rho;
+            for (int n = 0; n < ncomp; ++n) {
+                s(i,j,k,n) *= fac;
             }
-            out(i,j,k) = sum;
         });
     }
 }

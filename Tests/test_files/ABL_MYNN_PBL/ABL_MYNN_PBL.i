@@ -17,7 +17,7 @@ geometry.is_periodic = 1 1 0
 # MOST BOUNDARY (DEFAULT IS ADIABATIC FOR THETA)
 zlo.type = "surface_layer"
 erf.most.z0                 = 0.1  # from Cuxart et al. 2006
-erf.most.surf_temp          = 265.0 # initial value, should match input_sounding
+erf.most.pot_surf_temp      = 265.0 # initial value, should match input_sounding
 erf.most.surf_heating_rate  = -0.25 # [K/h] from Cuxart et al. 2006
 
 zhi.type        = "SlipWall"
@@ -30,6 +30,7 @@ erf.input_sounding_file = "input_sounding_GABLS1"
 
 # TIME STEP CONTROL
 erf.fixed_dt        = 1.0  # largest stable low Mach dt
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 erf.fixed_mri_dt_ratio = 6
 
 # DIAGNOSTICS & VERBOSITY

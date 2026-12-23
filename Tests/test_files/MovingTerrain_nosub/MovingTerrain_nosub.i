@@ -24,16 +24,14 @@ zhi.type = "SlipWall"
 erf.terrain_type = MovingFittedMesh   # moving terrain
 erf.terrain_smoothing = 2   # Sullivan 2004 approach
 
-erf.substepping_type   = None
+erf.timestepping_type = RK3_NoSubstepping
 erf.fixed_dt           = 0.005
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 
 # DIAGNOSTICS & VERBOSITY
 erf.sum_interval   = -1        # timesteps between computing mass
 erf.v              =  1        # verbosity in ERF.cpp
 amr.v              =  1        # verbosity in Amr.cpp
-
-# REFINEMENT / REGRIDDING
-amr.max_level       = 0       # maximum level number allowed
 
 # CHECKPOINT FILES
 erf.check_file      = chk     # root name of checkpoint file

@@ -11,7 +11,7 @@ using namespace amrex;
 
 /**
  * Read in the turbine locations in latitude-longitude from windturbines.txt
- * and convert it into x and y coordinates in metres
+ * and convert it into x and y coordinates in meters
  *
  * @param lev Integer specifying the current level
  */
@@ -31,6 +31,15 @@ WindFarm::read_tables (std::string windfarm_loc_table,
     read_windfarm_spec_table(windfarm_spec_table);
 }
 
+/**
+ * Read turbine locations from a table and convert them to Cartesian coordinates.
+ *
+ * @param[in] windfarm_loc_table Path to the turbine locations table.
+ * @param[in] x_y Boolean indicating if locations are provided as x and y coordinates.
+ * @param[in] lat_lon Boolean indicating if locations are provided as latitude and longitude.
+ * @param[in] windfarm_x_shift Shift applied to the resulting x coordinates.
+ * @param[in] windfarm_y_shift Shift applied to the resulting y coordinates.
+ */
 void
 WindFarm::read_windfarm_locations_table (const std::string windfarm_loc_table,
                                          bool x_y, bool lat_lon,
@@ -51,11 +60,21 @@ WindFarm::read_windfarm_locations_table (const std::string windfarm_loc_table,
     set_turb_loc(xloc, yloc);
 }
 
+/**
+ * Initialize turbine locations from latitude and longitude coordinates.
+ *
+ * @param[in] windfarm_loc_table Path to the turbine locations table.
+ * @param[in] windfarm_x_shift Shift applied to the resulting x coordinates.
+ * @param[in] windfarm_y_shift Shift applied to the resulting y coordinates.
+ */
 void
 WindFarm::init_windfarm_lat_lon (const std::string windfarm_loc_table,
                                  const Real windfarm_x_shift,
                                  const Real windfarm_y_shift)
 {
+    // Re-reading the file must not append to a previous level's list.
+    xloc.clear();
+    yloc.clear();
 
     // Read turbine locations from windturbines.txt
     std::ifstream file(windfarm_loc_table);
@@ -90,12 +109,21 @@ WindFarm::init_windfarm_lat_lon (const std::string windfarm_loc_table,
     // Rotate about that point
     ParmParse pp("erf");
     std::string fname_usgs;
-    auto valid_fname_USGS = pp.query("terrain_file_name_USGS",fname_usgs);
+    auto valid_fname_USGS = pp.queryAdd("terrain_file_name_USGS",fname_usgs);
     Real lon_ref, lat_ref;
 
     if (valid_fname_USGS) {
         std::ifstream file_usgs(fname_usgs);
+        if (!file_usgs.is_open()) {
+            amrex::Error("Could not open the file " + fname_usgs + " specified by the inputs file entry"
+                         " erf.terrain_file_name_USGS. Either correct the entry or remove it, in which"
+                         " case the reference point is taken from the turbine locations.");
+        }
         file_usgs >> lon_ref >> lat_ref;
+        if (file_usgs.fail()) {
+            amrex::Error("Could not read the reference longitude and latitude from the first line of "
+                         + fname_usgs + ", specified by the inputs file entry erf.terrain_file_name_USGS.");
+        }
         file_usgs.close();
         lon_ref = lon_ref*M_PI/Real(180.0);
         lat_ref = lat_ref*M_PI/Real(180.0);
@@ -114,8 +142,8 @@ WindFarm::init_windfarm_lat_lon (const std::string windfarm_loc_table,
         Real delta_lat = (lat[it] - lat_ref);
         Real delta_lon = (lon[it] - lon_ref);
 
-        Real term1 = std::pow(sin(delta_lat/two),2);
-        Real term2 = cos(lat[it])*cos(lat_ref)*std::pow(sin(delta_lon/two),2);
+        Real term1 = amrex::Math::powi<2>(sin(delta_lat/two));
+        Real term2 = cos(lat[it])*cos(lat_ref)*amrex::Math::powi<2>(sin(delta_lon/two));
         Real dist =  two*rad_earth*std::asin(std::sqrt(term1 + term2));
         Real dy_turb = delta_lat * m_per_deg_lat * Real(180.0)/M_PI ;
 
@@ -127,7 +155,7 @@ WindFarm::init_windfarm_lat_lon (const std::string windfarm_loc_table,
                 Abort("The value of dist is less than dy_turb "+ std::to_string(dist) + " " + std::to_string(dy_turb));
             }
         }
-        Real tmp = std::pow(dist,2) - std::pow(dy_turb,2);
+        Real tmp = amrex::Math::powi<2>(dist) - amrex::Math::powi<2>(dy_turb);
 
         if(std::fabs(tmp)<1e-8){
             tmp = zero;
@@ -150,6 +178,11 @@ WindFarm::init_windfarm_lat_lon (const std::string windfarm_loc_table,
     }
 }
 
+/**
+ * Initialize turbine locations from Cartesian x and y coordinates.
+ *
+ * @param[in] windfarm_loc_table Path to the turbine locations table.
+ */
 void
 WindFarm::init_windfarm_x_y (const std::string windfarm_loc_table)
 {
@@ -162,6 +195,10 @@ WindFarm::init_windfarm_x_y (const std::string windfarm_loc_table)
     // Vector of vectors to store the matrix
     Real value1, value2;
 
+    // Re-reading the file must not append to a previous level's list.
+    xloc.clear();
+    yloc.clear();
+
     while (file >> value1 >> value2) {
         value1 = value1 + 1e-3;
         value2 = value2 + 1e-3;
@@ -172,6 +209,11 @@ WindFarm::init_windfarm_x_y (const std::string windfarm_loc_table)
 }
 
 
+/**
+ * Read turbine performance specifications from a table.
+ *
+ * @param[in] windfarm_spec_table Path to the turbine specifications table.
+ */
 void
 WindFarm::read_windfarm_spec_table (const std::string windfarm_spec_table)
 {
@@ -191,14 +233,21 @@ WindFarm::read_windfarm_spec_table (const std::string windfarm_spec_table)
         Print() << "Reading in wind farm specifications table: " << windfarm_spec_table << "\n";
     }
 
-    int nlines;
-    file_turb_table >> nlines;
+    // The power curve is interpolated (and extrapolated) linearly, which needs two points
+    int nlines = 0;
+    if (!(file_turb_table >> nlines) || nlines < 2) {
+        Abort("The first line of " + windfarm_spec_table + " must be the number of power-curve "
+              "entries, at least 2. Aborting.....");
+    }
     wind_speed.resize(nlines);
     thrust_coeff.resize(nlines);
     power.resize(nlines);
 
     Real rotor_dia;
-    file_turb_table >> hub_height >> rotor_dia >> thrust_coeff_standing >> nominal_power;
+    if (!(file_turb_table >> hub_height >> rotor_dia >> thrust_coeff_standing >> nominal_power)) {
+        Abort("Could not read the hub height, rotor diameter, standing thrust coefficient and "
+              "nominal power from the second line of " + windfarm_spec_table + ". Aborting.....");
+    }
     rotor_rad = rotor_dia*myhalf;
     if(rotor_rad > hub_height) {
         Abort("The blade length is more than the hub height. Check the second line in wind-turbine-1.tbl. Aborting.....");
@@ -208,7 +257,10 @@ WindFarm::read_windfarm_spec_table (const std::string windfarm_spec_table)
     }
 
     for(int iline=0;iline<nlines;iline++){
-        file_turb_table >> wind_speed[iline] >> thrust_coeff[iline] >> power[iline];
+        if (!(file_turb_table >> wind_speed[iline] >> thrust_coeff[iline] >> power[iline])) {
+            Abort(windfarm_spec_table + " has fewer than the " + std::to_string(nlines) +
+                  " power-curve entries its first line gives. Aborting.....");
+        }
         if(thrust_coeff[iline] > one) {
             Abort("The thrust coefficient is greater than one. Check wind-turbine-1.tbl. Aborting.....");
         }
@@ -220,9 +272,17 @@ WindFarm::read_windfarm_spec_table (const std::string windfarm_spec_table)
 
 }
 
+/**
+ * Read turbine blade geometry and properties from a table.
+ *
+ * @param[in] windfarm_blade_table Path to the turbine blade properties table.
+ */
 void
 WindFarm::read_windfarm_blade_table (const std::string windfarm_blade_table)
 {
+    // Re-reading the table must not append to a previous read (#5180)
+    bld_rad_loc.clear(); bld_twist.clear(); bld_chord.clear();
+
     std::ifstream filename(windfarm_blade_table);
     std::string line;
     Real temp, var1, var2, var3;
@@ -253,9 +313,17 @@ WindFarm::read_windfarm_blade_table (const std::string windfarm_blade_table)
     }
 }
 
+/**
+ * Read extended turbine performance specifications from a table.
+ *
+ * @param[in] windfarm_spec_table_extra Path to the extended turbine specifications table.
+ */
 void
 WindFarm::read_windfarm_spec_table_extra (const std::string windfarm_spec_table_extra)
 {
+    // Re-reading the table must not append to a previous read (#5180)
+    velocity.clear(); C_P.clear(); C_T.clear(); rotor_RPM.clear(); blade_pitch.clear();
+
     // Open the file
     std::ifstream file(windfarm_spec_table_extra);
 
@@ -292,6 +360,12 @@ WindFarm::read_windfarm_spec_table_extra (const std::string windfarm_spec_table_
 }
 
 
+/**
+ * Read airfoil data from a directory of tables.
+ *
+ * @param[in] windfarm_airfoil_tables Path to the directory containing airfoil tables.
+ * @param[in] windfarm_blade_table Path to the turbine blade properties table.
+ */
 void
 WindFarm::read_windfarm_airfoil_tables (const std::string windfarm_airfoil_tables,
                                         const std::string windfarm_blade_table)
@@ -338,15 +412,19 @@ WindFarm::read_windfarm_airfoil_tables (const std::string windfarm_airfoil_table
 
     // Process each file
     int count = 0;
-    bld_airfoil_aoa.resize(n_bld_sections);
-    bld_airfoil_Cl.resize(n_bld_sections);
-    bld_airfoil_Cd.resize(n_bld_sections);
+    // assign, not resize, which would keep the inner vectors of a previous read (#5180)
+    bld_airfoil_aoa.assign(n_bld_sections, {});
+    bld_airfoil_Cl.assign(n_bld_sections, {});
+    bld_airfoil_Cd.assign(n_bld_sections, {});
     for (const auto& filePath : files) {
         std::ifstream filename(filePath.c_str());
 
+        // Every file in this directory is one blade section, and the sections are
+        // filled in sorted order, so one that cannot be read cannot be skipped over:
+        // doing so would shift every later section into the wrong slot.
         if (!filename.is_open()) {
-            std::cerr << "Failed to open file: " << filePath << std::endl;
-            continue;  // Move on to the next file
+            Abort("Could not open the airfoil section file " + filePath + " found in the directory " +
+                  windfarm_airfoil_tables + ". Exiting...");
         }
 
            std::cout << "Reading file: " << filePath << std::endl;
@@ -372,13 +450,22 @@ WindFarm::read_windfarm_airfoil_tables (const std::string windfarm_airfoil_table
     set_blade_airfoil_spec(bld_airfoil_aoa, bld_airfoil_Cl, bld_airfoil_Cd);
 }
 
+/**
+ * Fill a MultiFab with the number of turbines per cell and determine base heights.
+ *
+ * @param[in] geom Geometry defining the domain.
+ * @param[in,out] mf_Nturb MultiFab to be filled with turbine counts per cell.
+ * @param[in] z_phys_nd Node-centered physical height FAB.
+ */
 void
 WindFarm::fill_Nturb_multifab (const Geometry& geom,
                                MultiFab& mf_Nturb,
-                               std::unique_ptr<MultiFab>& z_phys_nd)
+                               std::unique_ptr<MultiFab>& z_phys_nd,
+                               bool set_zloc)
 {
-
-    zloc.resize(xloc.size(),zero);
+    // zloc is set from level 0 only.  assign, not resize: resize keeps the previous values,
+    // which the sums below would then add to.
+    if (set_zloc) { zloc.assign(xloc.size(), zero); }
     Vector<int> is_counted;
     is_counted.resize(xloc.size(),0);
 
@@ -402,7 +489,7 @@ WindFarm::fill_Nturb_multifab (const Geometry& geom,
     int j_lo = geom.Domain().smallEnd(1); int j_hi = geom.Domain().bigEnd(1);
     auto dx = geom.CellSizeArray();
     if(dx[0]<= 1e-3 or dx[1]<=1e-3 or dx[2]<= 1e-3) {
-        Abort("The value of mesh spacing for wind farm parametrization cannot be less than 1e-3 m. "
+        Abort("The value of grid spacing for wind farm parametrization cannot be less than 1e-3 m. "
               "It should be usually of order 1 m");
     }
     auto ProbLoArr = geom.ProbLoArray();
@@ -410,13 +497,19 @@ WindFarm::fill_Nturb_multifab (const Geometry& geom,
     int num_turb = xloc.size();
 
     bool is_terrain = z_phys_nd ? true: false;
+    const bool find_zloc = is_terrain && set_zloc;
+
+    // The ground is at the bottom of the domain, not at the bottom of each box --
+    //    these differ for every box that doesn't touch the ground, which happens
+    //    whenever the grids are decomposed in the vertical direction
+    const int k0 = geom.Domain().smallEnd(2);
 
      // Initialize wind farm
     for ( MFIter mfi(mf_Nturb,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         const Box& bx     = mfi.tilebox();
         auto  Nturb_array = mf_Nturb.array(mfi);
-        const Array4<const Real>& z_nd_arr = z_phys_nd->const_array(mfi);
-        int k0 = bx.smallEnd()[2];
+        // Read only when is_terrain, so leave it empty when there is no z_phys_nd
+        const Array4<const Real> z_nd_arr = (is_terrain) ? z_phys_nd->const_array(mfi) : Array4<const Real>{};
         ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             int li = amrex::min(amrex::max(i, i_lo), i_hi);
             int lj = amrex::min(amrex::max(j, j_lo), j_hi);
@@ -430,8 +523,14 @@ WindFarm::fill_Nturb_multifab (const Geometry& geom,
                 if( d_xloc_ptr[it]+1e-3 > x1 and d_xloc_ptr[it]+1e-3 < x2 and
                     d_yloc_ptr[it]+1e-3 > y1 and d_yloc_ptr[it]+1e-3 < y2){
                     Nturb_array(i,j,k,0) = Nturb_array(i,j,k,0) + 1;
-                    // Perform atomic operations to ensure "increment only once"
-                    if (is_terrain) {
+                    //
+                    // Only the cell at the bottom of the domain counts this turbine and
+                    //    stores its surface elevation.  d_is_counted is a per-rank array
+                    //    which is summed over all ranks below, so if we counted at every k
+                    //    then a column spread over more than one rank (which happens when
+                    //    the grids are decomposed in z) would be counted more than once.
+                    //
+                    if (find_zloc and k == k0) {
                         int expected = 0;
                         int desired = 1;
                         // Atomic Compare-And-Swap: Increment only if d_is_counted_ptr[it] was 0
@@ -445,6 +544,10 @@ WindFarm::fill_Nturb_multifab (const Geometry& geom,
         });
     }
 
+    mf_Nturb.FillBoundary(geom.periodicity());
+
+    if (!set_zloc) { return; }
+
     Gpu::copy(Gpu::deviceToHost, d_zloc.begin(), d_zloc.end(), zloc.begin());
     Gpu::copy(Gpu::deviceToHost, d_is_counted.begin(), d_is_counted.end(), is_counted.begin());
 
@@ -455,6 +558,8 @@ WindFarm::fill_Nturb_multifab (const Geometry& geom,
     amrex::ParallelAllReduce::Sum(is_counted.data(),
                                   is_counted.size(),
                                   amrex::ParallelContext::CommunicatorAll());
+
+    set_turb_zloc(zloc);
 
     for(int it=0;it<num_turb;it++) {
         if(is_terrain and
@@ -477,11 +582,21 @@ WindFarm::fill_Nturb_multifab (const Geometry& geom,
     }*/
 }
 
+/**
+ * Fill the SMark MultiFab for mesoscale model parametrization.
+ *
+ * @param[in] geom Geometry defining the domain.
+ * @param[in,out] mf_SMark MultiFab to be filled with turbine markers.
+ * @param[in] mf_Nturb MultiFab containing turbine counts per cell.
+ * @param[in] z_phys_nd Node-centered physical height FAB.
+ * @param[in] z_sfc_nd Heights of the ground at the nodes.
+ */
 void
 WindFarm::fill_SMark_multifab_mesoscale_models (const Geometry& geom,
                                                 MultiFab& mf_SMark,
                                                 const MultiFab& mf_Nturb,
-                                                std::unique_ptr<MultiFab>& z_phys_nd)
+                                                std::unique_ptr<MultiFab>& z_phys_nd,
+                                                const std::unique_ptr<MultiFab>& z_sfc_nd)
 {
     mf_SMark.setVal(-1.0);
 
@@ -498,6 +613,8 @@ WindFarm::fill_SMark_multifab_mesoscale_models (const Geometry& geom,
     int j_lo = geom.Domain().smallEnd(1); int j_hi = geom.Domain().bigEnd(1);
     int k_lo = geom.Domain().smallEnd(2); int k_hi = geom.Domain().bigEnd(2);
 
+    // Node heights come from z_phys_nd, or from the flat mesh if there is none
+    const bool is_terrain = (z_phys_nd != nullptr);
     auto dx = geom.CellSizeArray();
     auto ProbLoArr = geom.ProbLoArray();
 
@@ -507,8 +624,10 @@ WindFarm::fill_SMark_multifab_mesoscale_models (const Geometry& geom,
         const Box& gbx    = mfi.growntilebox(1);
         auto  SMark_array = mf_SMark.array(mfi);
         auto  Nturb_array = mf_Nturb.array(mfi);
-        const Array4<const Real>& z_nd_arr = z_phys_nd->const_array(mfi);
-        int k0 = gbx.smallEnd()[2];
+        const Array4<const Real> z_nd_arr = (is_terrain) ? z_phys_nd->const_array(mfi) : Array4<const Real>{};
+        // The hub height is above the ground, not above the bottom of this box -- these
+        //    differ for every box that doesn't touch the ground
+        const Array4<const Real> z_sfc_arr = (is_terrain) ? z_sfc_nd->const_array(mfi) : Array4<const Real>{};
 
         ParallelFor(gbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             if(Nturb_array(i,j,k,0) > 0) {
@@ -516,10 +635,10 @@ WindFarm::fill_SMark_multifab_mesoscale_models (const Geometry& geom,
                 int lj = amrex::min(amrex::max(j, j_lo), j_hi);
                 int lk = amrex::min(amrex::max(k, k_lo), k_hi);
 
-                Real z1 = z_nd_arr(li,lj,lk  );
-                Real z2 = z_nd_arr(li,lj,lk+1);
+                Real z1 = (is_terrain) ? z_nd_arr(li,lj,lk  ) : ProbLoArr[2] +  lk   *dx[2];
+                Real z2 = (is_terrain) ? z_nd_arr(li,lj,lk+1) : ProbLoArr[2] + (lk+1)*dx[2];
 
-                Real zturb = z_nd_arr(li,lj,k0) + d_hub_height;
+                Real zturb = ((is_terrain) ? z_sfc_arr(li,lj,0) : ProbLoArr[2] + k_lo*dx[2]) + d_hub_height;
                 if (zturb+1e-3 > z1 and zturb+1e-3 < z2) {
                     SMark_array(i,j,k,0) = one;
                 }
@@ -528,6 +647,16 @@ WindFarm::fill_SMark_multifab_mesoscale_models (const Geometry& geom,
     }
 }
 
+
+/**
+ * Fill the SMark MultiFab identifying turbine disks and sampling points.
+ *
+ * @param[in] geom Geometry defining the domain.
+ * @param[in,out] mf_SMark MultiFab to be filled with turbine markers.
+ * @param[in] sampling_distance_by_D Normalized sampling distance.
+ * @param[in] turb_disk_angle Angle of the turbine disk in degrees.
+ * @param[in] z_phys_cc Cell-centered physical height FAB.
+ */
 void
 WindFarm::fill_SMark_multifab (const Geometry& geom,
                                MultiFab& mf_SMark,
@@ -535,31 +664,40 @@ WindFarm::fill_SMark_multifab (const Geometry& geom,
                                const Real& turb_disk_angle,
                                std::unique_ptr<MultiFab>& z_phys_cc)
 {
-    amrex::Gpu::DeviceVector<Real> d_xloc(xloc.size());
-    amrex::Gpu::DeviceVector<Real> d_yloc(yloc.size());
-    amrex::Gpu::DeviceVector<Real> d_zloc(yloc.size());
-    amrex::Gpu::copyAsync(amrex::Gpu::hostToDevice, xloc.begin(), xloc.end(), d_xloc.begin());
-    amrex::Gpu::copyAsync(amrex::Gpu::hostToDevice, yloc.begin(), yloc.end(), d_yloc.begin());
-    amrex::Gpu::copyAsync(amrex::Gpu::hostToDevice, zloc.begin(), zloc.end(), d_zloc.begin());
+    // Copy turbine locations to device
+    Gpu::DeviceVector<Real> d_xloc(xloc.size());
+    Gpu::DeviceVector<Real> d_yloc(yloc.size());
+    Gpu::DeviceVector<Real> d_zloc(zloc.size());
+
+    Gpu::copy(Gpu::hostToDevice, xloc.begin(), xloc.end(), d_xloc.begin());
+
+    Gpu::copy(Gpu::hostToDevice, yloc.begin(), yloc.end(), d_yloc.begin());
+
+    Gpu::copy(Gpu::hostToDevice, zloc.begin(), zloc.end(), d_zloc.begin());
 
     Real d_rotor_rad = rotor_rad;
     Real d_hub_height = hub_height;
-    Real d_sampling_distance = sampling_distance_by_D*two*rotor_rad;
+    Real d_sampling_distance = sampling_distance_by_D * two * rotor_rad;
 
-    Real* d_xloc_ptr     = d_xloc.data();
-    Real* d_yloc_ptr     = d_yloc.data();
-    Real* d_zloc_ptr     = d_zloc.data();
+    Real* d_xloc_ptr = d_xloc.data();
+    Real* d_yloc_ptr = d_yloc.data();
+    Real* d_zloc_ptr = d_zloc.data();
 
     mf_SMark.setVal(-1.0);
 
-    int i_lo = geom.Domain().smallEnd(0); int i_hi = geom.Domain().bigEnd(0);
-    int j_lo = geom.Domain().smallEnd(1); int j_hi = geom.Domain().bigEnd(1);
-    int k_lo = geom.Domain().smallEnd(2); int k_hi = geom.Domain().bigEnd(2);
+    const int i_lo = geom.Domain().smallEnd(0);
+    const int i_hi = geom.Domain().bigEnd(0);
+    const int j_lo = geom.Domain().smallEnd(1);
+    const int j_hi = geom.Domain().bigEnd(1);
+    const int k_lo = geom.Domain().smallEnd(2);
+    const int k_hi = geom.Domain().bigEnd(2);
+
     auto dx = geom.CellSizeArray();
     auto ProbLoArr = geom.ProbLoArray();
-    int num_turb = xloc.size();
 
-    Real theta = turb_disk_angle*M_PI/Real(180.0)-myhalf*M_PI;
+    const int num_turb = static_cast<int>(xloc.size());
+
+    Real theta = turb_disk_angle * M_PI / Real(180.0) - myhalf * M_PI;
 
     set_turb_disk_angle(theta);
     my_turb_disk_angle = theta;
@@ -567,63 +705,158 @@ WindFarm::fill_SMark_multifab (const Geometry& geom,
     Real nx = -std::cos(theta);
     Real ny = -std::sin(theta);
 
-     // Initialize wind farm
-    for ( MFIter mfi(mf_SMark,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        const Box& gbx      = mfi.growntilebox(1);
-        auto  SMark_array = mf_SMark.array(mfi);
+    // ------------------------------------------------------------
+    // Device-side overlap information
+    //
+    // overlap_info[0] = overlap flag
+    // overlap_info[1] = first turbine index
+    // overlap_info[2] = second turbine index
+    // ------------------------------------------------------------
 
-        const Array4<const Real>& z_cc_arr = z_phys_cc->const_array(mfi)
+    int h_overlap_info[3] = {0, -1, -1};
 
-        ParallelFor(gbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            int ii = amrex::min(amrex::max(i, i_lo), i_hi);
-            int jj = amrex::min(amrex::max(j, j_lo), j_hi);
-            int kk = amrex::min(amrex::max(k, k_lo), k_hi);
+    Gpu::DeviceVector<int> d_overlap_info(3);
 
-            // The x and y extents of the current mesh cell
+    Gpu::copy(Gpu::hostToDevice, h_overlap_info, h_overlap_info + 3, d_overlap_info.begin());
 
-            Real x1 = ProbLoArr[0] + ii*dx[0];
-            Real x2 = ProbLoArr[0] + (ii+1)*dx[0];
-            Real y1 = ProbLoArr[1] + jj*dx[1];
-            Real y2 = ProbLoArr[1] + (jj+1)*dx[1];
+    int* d_overlap_info_ptr = d_overlap_info.data();
 
-            // The mesh cell centered z value
+    // ------------------------------------------------------------
+    // Initialize wind farm
+    // ------------------------------------------------------------
 
-            Real z = z_cc_arr(ii,jj,kk);
+    for (MFIter mfi(mf_SMark, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+    {
+        const Box& gbx = mfi.growntilebox(1);
 
-            int turb_indices_overlap[2];
-            int check_int = 0;
-            for(int it=0; it<num_turb; it++){
-                Real x0 = d_xloc_ptr[it] + d_sampling_distance*nx;
-                Real y0 = d_yloc_ptr[it] + d_sampling_distance*ny;
+        auto SMark_array = mf_SMark.array(mfi);
 
-                Real z0 = d_zloc_ptr[it];
+        const Array4<const Real>& z_cc_arr = z_phys_cc->const_array(mfi);
 
-                bool is_cell_marked = find_if_marked(x1, x2, y1, y2, x0, y0,
-                                                     nx, ny, d_hub_height+z0, d_rotor_rad, z);
-                if(is_cell_marked) {
-                    SMark_array(i,j,k,0) = it;
-                }
-                x0 = d_xloc_ptr[it];
-                y0 = d_yloc_ptr[it];
+        ParallelFor(
+            gbx,
+            [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+            {
+                int ii = amrex::min(amrex::max(i, i_lo), i_hi);
+                int jj = amrex::min(amrex::max(j, j_lo), j_hi);
+                int kk = amrex::min(amrex::max(k, k_lo), k_hi);
 
-                is_cell_marked = find_if_marked(x1, x2, y1, y2, x0, y0,
-                                                nx, ny, d_hub_height+z0, d_rotor_rad, z);
-                if(is_cell_marked) {
-                    SMark_array(i,j,k,1) = it;
-                    turb_indices_overlap[check_int] = it;
-                    check_int++;
-                    if(check_int > 1){
-                        printf("Actuator disks with indices %d and %d are overlapping\n",
-                               turb_indices_overlap[0],turb_indices_overlap[1]);
-                        amrex::Error("Actuator disks are overlapping. Visualize actuator_disks.vtk "
-                        " and check the windturbine locations input file. Exiting..");
+                // ------------------------------------------------
+                // Mesh-cell x/y extents
+                // ------------------------------------------------
+
+                Real x1 = ProbLoArr[0] + ii * dx[0];
+                Real x2 = ProbLoArr[0] + (ii + 1) * dx[0];
+
+                Real y1 = ProbLoArr[1] + jj * dx[1];
+                Real y2 = ProbLoArr[1] + (jj + 1) * dx[1];
+
+                // ------------------------------------------------
+                // Cell-centered physical z
+                // ------------------------------------------------
+
+                Real z = z_cc_arr(ii, jj, kk);
+
+                int check_int = 0;
+                int first_turb = -1;
+
+                for (int it = 0; it < num_turb; ++it)
+                {
+                    Real z0 = d_zloc_ptr[it];
+
+                    // ------------------------------------------------
+                    // Sampling point upstream/downstream of turbine
+                    // ------------------------------------------------
+
+                    Real x0 = d_xloc_ptr[it] + d_sampling_distance * nx;
+
+                    Real y0 = d_yloc_ptr[it] + d_sampling_distance * ny;
+
+                    bool is_cell_marked =
+                        find_if_marked(
+                            x1, x2, y1, y2,
+                            x0, y0,
+                            nx, ny,
+                            d_hub_height + z0,
+                            d_rotor_rad,
+                            z);
+
+                    if (is_cell_marked)
+                    {
+                        SMark_array(i, j, k, 0) = it;
+                    }
+
+                    // ------------------------------------------------
+                    // Actual turbine disk
+                    // ------------------------------------------------
+
+                    x0 = d_xloc_ptr[it];
+                    y0 = d_yloc_ptr[it];
+
+                    is_cell_marked =
+                        find_if_marked(
+                            x1, x2, y1, y2,
+                            x0, y0,
+                            nx, ny,
+                            d_hub_height + z0,
+                            d_rotor_rad,
+                            z);
+
+                    if (is_cell_marked)
+                    {
+                        SMark_array(i, j, k, 1) = it;
+
+                        if (check_int == 0)
+                        {
+                            first_turb = it;
+                        }
+
+                        ++check_int;
+
+                        // ------------------------------------------------
+                        // More than one turbine disk marks this cell
+                        // ------------------------------------------------
+
+                        if (check_int > 1)
+                        {
+                            // Set overlap flag.
+                            amrex::Gpu::Atomic::Exch(&d_overlap_info_ptr[0], 1);
+
+                            // Save the turbine indices. Multiple threads
+                            // may write these, so use atomics.
+                            amrex::Gpu::Atomic::Exch(&d_overlap_info_ptr[1], first_turb);
+
+                            amrex::Gpu::Atomic::Exch(&d_overlap_info_ptr[2], it);
+                        }
                     }
                 }
-            }
-        });
+            });
+    }
+
+    // ------------------------------------------------------------
+    // Copy overlap information back to host.
+    // This also synchronizes the GPU work.
+    // ------------------------------------------------------------
+
+    Gpu::copy(Gpu::deviceToHost, d_overlap_info.begin(), d_overlap_info.end(), h_overlap_info);
+
+    // ------------------------------------------------------------
+    // Handle overlap on the HOST, not inside the GPU kernel.
+    // ------------------------------------------------------------
+
+    if (h_overlap_info[0] != 0)
+    {
+        amrex::Error(
+            "Actuator disks with indices " + std::to_string(h_overlap_info[1]) +
+            " and " + std::to_string(h_overlap_info[2]) + " are overlapping. "
+            "Visualize actuator_disks.vtk and check the "
+            "windturbine locations input file. Exiting..");
     }
 }
 
+/**
+ * Write the turbine hub locations to a VTK file.
+ */
 void
 WindFarm::write_turbine_locations_vtk ()
 {
@@ -643,6 +876,12 @@ WindFarm::write_turbine_locations_vtk ()
 }
 
 
+/**
+ * Write the actuator disks and sampling disks to VTK files.
+ *
+ * @param[in] geom Geometry defining the domain.
+ * @param[in] sampling_distance_by_D Normalized sampling distance.
+ */
 void
 WindFarm::write_actuator_disks_vtk (const Geometry& geom,
                                     const Real& sampling_distance_by_D)
@@ -747,5 +986,4 @@ WindFarm::write_actuator_disks_vtk (const Geometry& geom,
         fclose(file_averaging_disks_in_dom);
     }
 }
-
 

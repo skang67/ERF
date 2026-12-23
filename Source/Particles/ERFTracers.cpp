@@ -1,6 +1,7 @@
 #include <string>
 #include <ERF.H>
 #include <ERFPC.H>
+#include <ERF_ReadCheckpointMF.H>
 
 #ifdef ERF_USE_PARTICLES
 
@@ -13,7 +14,7 @@ void ERF::readTracersParams ()
 
     m_use_tracer_particles = 0;
 
-    pp.query(std::string("use_"+ERFParticleNames::tracers).c_str(), m_use_tracer_particles);
+    pp.queryAdd(std::string("use_"+ERFParticleNames::tracers).c_str(), m_use_tracer_particles);
 
     if (m_use_tracer_particles) {
         particleData.addName(ERFParticleNames::tracers);
@@ -24,7 +25,7 @@ void ERF::readTracersParams ()
 /*! Initialize tracer particles */
 void ERF::initializeTracers ( ParGDBBase* a_gdb,
                               const Vector<std::unique_ptr<MultiFab>>& a_z_phys_nd,
-                              const Real time)
+                              const double time)
 {
     auto& namelist_unalloc( particleData.getNamesUnalloc() );
 
@@ -39,8 +40,8 @@ void ERF::initializeTracers ( ParGDBBase* a_gdb,
             pc->InitializeParticles(time,a_z_phys_nd[0]);
             if (pc->TotalNumberOfParticles() > 0) {
                 amrex::Print() << "Initialized " << pc->TotalNumberOfParticles() << " tracer particles.\n";
-                particleData.pushBack(ERFParticleNames::tracers, pc);
             }
+            particleData.pushBack(ERFParticleNames::tracers, pc);
         }
     }
 
@@ -66,7 +67,7 @@ void ERF::restartTracers ( ParGDBBase* a_gdb,
             AMREX_ASSERT(m_use_tracer_particles);
             std::string m_name = ERFParticleNames::tracers;
             std::string HeaderFileName(a_fname + "/" + m_name + "/Header");
-            if (FileExists(HeaderFileName)) {
+            if (erf_checkpoint::file_exists_on_io(HeaderFileName)) {
                 ERFPC* pc = new ERFPC(a_gdb, m_name);
                 pc->Restart(a_fname, m_name);
                 amrex::Print() << "Restarted " << pc->TotalNumberOfParticles() << " tracer particles.\n";
@@ -84,7 +85,7 @@ void ERF::restartTracers ( ParGDBBase* a_gdb,
 
 /*! Evolve tracers particles for one time step*/
 void ERF::evolveTracers ( int                                        a_lev,
-                          Real                                       a_dt_lev,
+                          double                                      a_dt_lev,
                           Vector<Vector<MultiFab>>&                  a_vars_new,
                           const Vector<std::unique_ptr<MultiFab>>&   a_z_phys_nd )
 {

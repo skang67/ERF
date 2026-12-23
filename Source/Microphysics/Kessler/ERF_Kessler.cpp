@@ -1,22 +1,25 @@
 #include <ERF_EOS.H>
 #include <ERF_TileNoZ.H>
-#include "ERF_Kessler.H"
+
 #include "ERF_DataStruct.H"
+#include "ERF_Kessler.H"
+#include "ERF_KesslerUtils.H"
+
+#include <cmath>
+#include <sstream>
 
 using namespace amrex;
 
 /**
  * Compute Precipitation-related Microphysics quantities.
  */
+
 void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
 {
     bool do_cond = m_do_cond;
+    const SatMethod sat_method = solverChoice.saturation_method;
     auto tabs    = mic_fab_vars[MicVar_Kess::tabs];
     auto domain  = m_geom.Domain();
-    int i_lo = domain.smallEnd(0);
-    int i_hi = domain.bigEnd(0);
-    int j_lo = domain.smallEnd(1);
-    int j_hi = domain.bigEnd(1);
     int k_lo = domain.smallEnd(2);
     int k_hi = domain.bigEnd(2);
     if (solverChoice.moisture_type == MoistureType::Kessler)
@@ -27,9 +30,15 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
         fz.define(convert(ba, IntVect(0,0,1)), dm, 1, 0); // No ghost cells
 
         Real dtn  = dt;
-        Real coef = dtn/m_dzmin;
+        // NOTE: coef carries only the reference vertical spacing. The physical
+        //       spacing is supplied by the inverse Jacobian in the tendency below,
+        //       since detJ = dz_phys/CellSize(2). Dividing by dz_phys here as well
+        //       would apply the vertical metric twice.
+        Real coef = dtn * m_geom.InvCellSize(2);
 
-        // Saturation and evaporation calculations go first
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for ( MFIter mfi(*tabs,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto qv_array    = mic_fab_vars[MicVar_Kess::qv]->array(mfi);
             auto qc_array    = mic_fab_vars[MicVar_Kess::qcl]->array(mfi);
@@ -41,12 +50,7 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
             auto rho_array   = mic_fab_vars[MicVar_Kess::rho]->array(mfi);
 
             auto tbx = mfi.tilebox();
-            if (tbx.smallEnd(0) == i_lo) { tbx.growLo(0,-m_real_width); }
-            if (tbx.bigEnd(0)   == i_hi) { tbx.growHi(0,-m_real_width); }
-            if (tbx.smallEnd(1) == j_lo) { tbx.growLo(1,-m_real_width); }
-            if (tbx.bigEnd(1)   == j_hi) { tbx.growHi(1,-m_real_width); }
 
-            // Expose for GPU
             Real d_fac_cond = m_fac_cond;
 
             ParallelFor(tbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
@@ -55,78 +59,34 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
                 qc_array(i,j,k) = std::max(Real(0), qc_array(i,j,k));
                 qp_array(i,j,k) = std::max(Real(0), qp_array(i,j,k));
 
-                //------- Autoconversion/accretion
-                Real qcc, auto_r, accrr;
-                Real qsat, dtqsat;
-                Real dq_clwater_to_rain, dq_rain_to_vapor, dq_clwater_to_vapor, dq_vapor_to_clwater;
-
+                Real qsat_local, dtqsat_local;
                 Real pressure = pres_array(i,j,k);
-                erf_qsatw(tabs_array(i,j,k), pressure, qsat);
-                erf_dtqsatw(tabs_array(i,j,k), pressure, dtqsat);
+                // Kessler stores pressure in mbar / hPa for the qsat helpers.
+                erf_qsatw_dtqsatw(tabs_array(i,j,k), pressure, qsat_local, dtqsat_local, sat_method);
 
-                if (qsat <= Real(0)) {
+                if (qsat_local <= Real(0)) {
                     amrex::Warning("qsat computed as non-positive; setting to Real(0)!");
-                    qsat = Real(0);
+                    qsat_local = Real(0);
                 }
 
-                // If there is precipitating water (i.e. rain), and the cell is not saturated
-                // then the rain water can evaporate leading to extraction of latent heat, hence
-                // reducing temperature and creating negative buoyancy
+                const KesslerSourceTerms source_terms = kessler_warm_rain_sources(
+                    qv_array(i,j,k), qc_array(i,j,k), qp_array(i,j,k), rho_array(i,j,k),
+                    pressure, qsat_local, dtqsat_local, dtn, do_cond, d_fac_cond);
 
-                dq_clwater_to_rain  = Real(0);
-                dq_rain_to_vapor    = Real(0);
-                dq_vapor_to_clwater = Real(0);
-                dq_clwater_to_vapor = Real(0);
-
-                //Real fac = qsat*Real(4093.0)*L_v/(Cp_d*std::pow(tabs_array(i,j,k)-Real(36.0),2));
-                //Real fac = qsat*L_v*L_v/(Cp_d*R_v*tabs_array(i,j,k)*tabs_array(i,j,k));
-                Real fac = (L_v/Cp_d)*dtqsat;
-
-                // If water vapor content exceeds saturation value, then vapor condenses to water and latent heat is released, increasing temperature
-                if ( (qv_array(i,j,k) > qsat) && do_cond ) {
-                    dq_vapor_to_clwater = std::min(qv_array(i,j,k), (qv_array(i,j,k)-qsat)/(Real(1) + fac));
-                }
-
-                // If water vapor is less than the saturated value, then the cloud water can evaporate,
-                // leading to evaporative cooling and reducing temperature
-                if ( (qv_array(i,j,k) < qsat) && (qc_array(i,j,k) > Real(0)) && do_cond ) {
-                    dq_clwater_to_vapor = std::min(qc_array(i,j,k), (qsat - qv_array(i,j,k))/(Real(1) + fac));
-                }
-
-                if (( qp_array(i,j,k) > Real(0)) && (qv_array(i,j,k) < qsat) ) {
-                    Real C = Real(1.6) + Real(124.9)*std::pow(Real(0.001)*rho_array(i,j,k)*qp_array(i,j,k),Real(0.2046));
-                    dq_rain_to_vapor = Real(1)/(Real(0.001)*rho_array(i,j,k))*(Real(1) - qv_array(i,j,k)/qsat)*C*std::pow(Real(0.001)*rho_array(i,j,k)*qp_array(i,j,k),Real(0.525))/
-                        (Real(5.4e5) + Real(2.55e6)/(pressure*qsat))*dtn;
-                    // The negative sign is to make this variable (vapor formed from evaporation)
-                    // a positive quantity (as qv/qs < 1)
-                    dq_rain_to_vapor = std::min({qp_array(i,j,k), dq_rain_to_vapor});
-
-                    // Removing latent heat due to evaporation from rain water to water vapor, reduces the (potential) temperature
-                }
-
-                // If there is cloud water present then do accretion and autoconversion to rain
-                if (qc_array(i,j,k) > Real(0)) {
-                    qcc = qc_array(i,j,k);
-
-                    auto_r = Real(0);
-                    if (qcc > qcw0) {
-                        auto_r = alphaelq;
-                    }
-
-                    accrr = Real(0);
-                    accrr = Real(2.2) * std::pow(qp_array(i,j,k) , Real(0.875));
-                    dq_clwater_to_rain = dtn *(accrr*qcc + auto_r*(qcc - qcw0));
-
-                    // If the amount of change is more than the amount of qc present, then dq = qc
-                    dq_clwater_to_rain = std::min(dq_clwater_to_rain, qc_array(i,j,k));
-                }
-
-                qv_array(i,j,k) += -dq_vapor_to_clwater + dq_clwater_to_vapor + dq_rain_to_vapor;
-                qc_array(i,j,k) +=  dq_vapor_to_clwater - dq_clwater_to_vapor - dq_clwater_to_rain;
-                qp_array(i,j,k) +=  dq_clwater_to_rain - dq_rain_to_vapor;
+                qv_array(i,j,k) += -source_terms.dq_vapor_to_cloud
+                                 +  source_terms.dq_cloud_to_vapor
+                                 +  source_terms.dq_rain_to_vapor;
+                qc_array(i,j,k) +=  source_terms.dq_vapor_to_cloud
+                                 -  source_terms.dq_cloud_to_vapor
+                                 -  source_terms.dq_cloud_to_rain;
+                qp_array(i,j,k) +=  source_terms.dq_cloud_to_rain
+                                 -  source_terms.dq_rain_to_vapor;
 
                 Real theta_over_T = theta_array(i,j,k)/tabs_array(i,j,k);
-                theta_array(i,j,k) += theta_over_T * d_fac_cond * (dq_vapor_to_clwater - dq_clwater_to_vapor - dq_rain_to_vapor);
+                theta_array(i,j,k) += theta_over_T * d_fac_cond
+                    * (source_terms.dq_vapor_to_cloud
+                       - source_terms.dq_cloud_to_vapor
+                       - source_terms.dq_rain_to_vapor);
 
                 qv_array(i,j,k) = std::max(Real(0), qv_array(i,j,k));
                 qc_array(i,j,k) = std::max(Real(0), qc_array(i,j,k));
@@ -136,129 +96,204 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
             });
         }
 
-        // Precompute terminal velocity for substepping
-        for ( MFIter mfi(fz, TilingIfNotGPU()); mfi.isValid(); ++mfi ){
-            auto rho_array = mic_fab_vars[MicVar_Kess::rho]->array(mfi);
-            auto qp_array  = mic_fab_vars[MicVar_Kess::qp]->array(mfi);
+        // Sedimentation couples cells only within a column. The one value read from another
+        // box is the donor qp of a box's top face: the cell just above the box, a ghost cell
+        // whenever the box ends below the domain top and another box sits on it. (qp at k-1
+        // is not used, and rho does not change here.) The warm-rain sources above have just
+        // updated qp in valid cells only, so refresh its z ghosts before the face fluxes and
+        // the fall Courant number that sizes the substeps are computed; the substep loop
+        // refreshes them again as the rain falls. No lateral ghost is read. When every box
+        // spans the domain in z, no box sits on another, the only ghost above a box is above
+        // the domain top (the top face takes no rain from it), and the fills are skipped.
+        const bool fill_qp_z_ghosts = sedimentation_needs_z_ghost_fill(ba, k_lo, k_hi);
+        if (fill_qp_z_ghosts) {
+            mic_fab_vars[MicVar_Kess::qp]->FillBoundary(IntVect(0,0,1), m_geom.periodicity());
+        }
 
-            auto fz_array  = fz.array(mfi);
-            const Box& tbz = mfi.tilebox();
+        auto const& ma_rho_arr = mic_fab_vars[MicVar_Kess::rho]->const_arrays();
+        auto const& ma_qp_arr = mic_fab_vars[MicVar_Kess::qp]->const_arrays();
+        // The sedimentation CFL uses fall speed, not precipitating mass flux.
+        // fz holds rho * Vt * qp only once the substep loop below fills it, so the
+        // reduction computes Vt from the same face state that loop uses. Each face is checked
+        // against the physical height of the cell it drains, as the limiter below is, so
+        // fast rain aloft in tall cells is not sized by the thinnest cell near the ground.
+        // A face inside the domain is also checked against the cell below it, the one its
+        // rain falls into (kessler_sizing_detJ): the count is fixed here, at the start of
+        // the step, while the cells below the rain front are still dry, and this covers the
+        // first cell the front enters.  Beyond that the donor cap in the substep loop
+        // (kessler_limit_precip_flux) is the backstop and keeps qp non-negative.  At the
+        // bottom of a box that does not touch the ground the cell below is a ghost cell;
+        // detJ_cc has one, filled by make_J.
+        // On an EB mesh detJ is the volume fraction, not a cell height, so the sizing uses
+        // the reference dz there (J = 1).  The limiter and the tendency below still use the
+        // volume fraction, so small cut cells can be donor-capped.
+        const auto ma_dJ = (m_detJ_cc && solverChoice.terrain_type != TerrainType::EB)
+                         ? m_detJ_cc->const_arrays() : MultiArray4<const Real>{};
+        const Real dz_ref = m_geom.CellSize(2);
+        const Real dt_full = dt;
+        GpuTuple<Real> max_courant_tuple = ParReduce(TypeList<ReduceOpMax>{},
+                                                         TypeList<Real>{},
+                                                         fz, IntVect(0),
+                                                         [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept
+                                                         -> GpuTuple<Real>
+                                                         {
+                                                             const auto& rho_arr = ma_rho_arr[box_no];
+                                                             const auto& qp_arr = ma_qp_arr[box_no];
+                                                             const Real rho_km1 = (k == k_lo) ? rho_arr(i,j,k) : rho_arr(i,j,k-1);
+                                                             const Real rho_k = (k == k_hi+1) ? rho_arr(i,j,k-1) : rho_arr(i,j,k);
+                                                             const Real qp_km1 = (k == k_lo) ? qp_arr(i,j,k) : qp_arr(i,j,k-1);
+                                                             const Real qp_k = (k == k_hi+1) ? qp_arr(i,j,k-1) : qp_arr(i,j,k);
+                                                             const KesslerFaceState face_state =
+                                                                 kessler_face_state(k, k_lo, k_hi, rho_km1, rho_k, qp_km1, qp_k);
+                                                             const int donor_k = kessler_face_donor_k(k, k_hi);
+                                                             const Real detJ_donor = (ma_dJ) ? ma_dJ[box_no](i,j,donor_k) : Real(1);
+                                                             const Real detJ_below = (ma_dJ && k > k_lo) ? ma_dJ[box_no](i,j,k-1) : detJ_donor;
+                                                             return { kessler_fall_courant(
+                                                                 kessler_terminal_velocity(face_state.rho, face_state.qp),
+                                                                 dt_full, dz_ref,
+                                                                 kessler_sizing_detJ(k, k_lo, k_hi, detJ_donor, detJ_below)) };
+                                                         });
+        Real max_courant = get<0>(max_courant_tuple);
+        //
+        // ParReduce over a MultiFab gives the local rank maximum here.  Every rank must
+        //    arrive at the SAME substep count: otherwise different parts of the domain
+        //    advance with different effective timesteps, the answer depends on the number
+        //    of ranks, and the ranks make different numbers of the collective FillBoundary
+        //    calls in the substep loop below.  A rank owning no boxes would also see
+        //    ReduceOpMax's lowest() initial value here.  (SAM's PrecipFall does this same
+        //    reduction for the same reasons.)
+        //
+        ParallelDescriptor::ReduceRealMax(max_courant);
 
-            ParallelFor(tbz, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
-            {
-                Real rho_avg, qp_avg;
+        //
+        // A NaN or infinite Courant number, or one that asks for more substeps than any
+        //    healthy state does, means the rain or density handed in is not usable; name
+        //    the cause here rather than casting it to an int.
+        //
+        if (!std::isfinite(max_courant) ||
+            max_courant > kessler_sedimentation_cfl_max * Real(kessler_max_sedimentation_substeps)) {
+            std::ostringstream message;
+            message.precision(17);
+            message << "Kessler: cannot size the rain sedimentation substeps: the largest fall"
+                    << " Courant number is " << max_courant << " (dt=" << dt
+                    << ", dz=" << dz_ref << "), which would need more than "
+                    << kessler_max_sedimentation_substeps << " substeps."
+                    << " The rain or density handed to the sedimentation is not usable.";
+            Abort(message.str());
+        }
 
-                if (k==k_lo) {
-                    rho_avg = rho_array(i,j,k);
-                    qp_avg  = qp_array(i,j,k);
-                } else if (k==k_hi+1) {
-                    rho_avg = rho_array(i,j,k-1);
-                    qp_avg  = qp_array(i,j,k-1);
-                } else {
-                    rho_avg = myhalf*(rho_array(i,j,k-1) + rho_array(i,j,k)); // Convert to g/cm^3
-                    qp_avg = myhalf*(qp_array(i,j,k-1)  + qp_array(i,j,k));
-                }
-
-                qp_avg = std::max(Real(0), qp_avg);
-
-                Real V_terminal = Real(36.34)*std::pow(rho_avg*Real(0.001)*qp_avg, Real(0.1346))*std::pow(rho_avg/Real(1.16), -myhalf); // in m/s
-
-                // NOTE: Fz is the sedimentation flux from the advective operator.
-                //       In the terrain-following coordinate system, the z-deriv in
-                //       the divergence uses the normal velocity (Omega). However,
-                //       there are no u/v compReal(1)nts to the sedimentation velocity.
-                //       Therefore, we simply end up with a division by detJ when
-                //       evaluating the source term: dJinv * (flux_hi - flux_lo) * dzinv.
-                fz_array(i,j,k) = rho_avg*V_terminal*qp_avg;
-            });
-        } // mfi
-
-        // Compute number of substeps from maximum terminal velocity
-        Real wt_max;
-        int n_substep;
-        auto const& ma_fz_arr = fz.const_arrays();
-        GpuTuple<Real> max = ParReduce(TypeList<ReduceOpMax>{},
-                                       TypeList<Real>{},
-                                       fz, IntVect(0),
-                                       [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept
-                                       -> GpuTuple<Real>
-                                       {
-                                           return { ma_fz_arr[box_no](i,j,k) };
-                                       });
-        wt_max = get<0>(max) + std::numeric_limits<Real>::epsilon();
-        n_substep = int( std::ceil(wt_max * coef / CFL_MAX) );
+        int n_substep = kessler_num_sedimentation_substeps(max_courant);
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(n_substep >= 1,
                                          "Kessler: Number of precipitation substeps must be greater than 0!");
         coef /= Real(n_substep);
         dtn  /= Real(n_substep);
 
-        // Substep the vertical advection
-        for (int nsub(0); nsub<n_substep; ++nsub) {
-            for ( MFIter mfi(*tabs, TilingIfNotGPU()); mfi.isValid(); ++mfi ){
+        for (int nsub(0); nsub<n_substep; ++nsub)
+        {
+            // Each substep updates qp in valid cells only, so refresh its z ghosts before the
+            // next one; otherwise the two boxes sharing a z face compute different fluxes
+            // through it and the column budget does not close. The fill above serves the
+            // first substep.
+            if (fill_qp_z_ghosts && nsub > 0) {
+                mic_fab_vars[MicVar_Kess::qp]->FillBoundary(IntVect(0,0,1), m_geom.periodicity());
+            }
+
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for ( MFIter mfi(*tabs, TileNoZ()); mfi.isValid(); ++mfi ){
                 auto rho_array = mic_fab_vars[MicVar_Kess::rho]->array(mfi);
                 auto qp_array  = mic_fab_vars[MicVar_Kess::qp]->array(mfi);
                 auto rain_accum_array = mic_fab_vars[MicVar_Kess::rain_accum]->array(mfi);
                 auto fz_array  = fz.array(mfi);
+                auto sed_array = m_sed.down->array(mfi);
+                const auto inflow_array = (m_sed_inflow) ? m_sed_inflow->const_array(mfi)
+                                                         : Array4<const Real>{};
+                const int inflow_flag = m_sed.inflow_flag_comp();
+                const Real inv_dt = Real(1) / dt;
 
                 const auto dJ_array = (m_detJ_cc) ? m_detJ_cc->const_array(mfi) : Array4<const Real>{};
 
                 const Box& tbx = mfi.tilebox();
                 const Box& tbz = mfi.tilebox(IntVect(0,0,1),IntVect(0));
 
-                // Update vertical flux every substep
                 ParallelFor(tbz, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
                 {
-                    Real rho_avg, qp_avg;
-                    if (k==k_lo) {
-                        rho_avg = rho_array(i,j,k);
-                        qp_avg  = qp_array(i,j,k);
-                    } else if (k==k_hi+1) {
-                        rho_avg = rho_array(i,j,k-1);
-                        qp_avg  = qp_array(i,j,k-1);
-                    } else {
-                        rho_avg = myhalf*(rho_array(i,j,k-1) + rho_array(i,j,k)); // Convert to g/cm^3
-                        qp_avg = myhalf*(qp_array(i,j,k-1)  + qp_array(i,j,k));
+                    const Real rho_km1 = (k == k_lo) ? rho_array(i,j,k) : rho_array(i,j,k-1);
+                    const Real rho_k = (k == k_hi+1) ? rho_array(i,j,k-1) : rho_array(i,j,k);
+                    const Real qp_km1 = (k == k_lo) ? qp_array(i,j,k) : qp_array(i,j,k-1);
+                    const Real qp_k = (k == k_hi+1) ? qp_array(i,j,k-1) : qp_array(i,j,k);
+                    const int donor_k = kessler_face_donor_k(k, k_hi);
+                    const KesslerFaceState face_state =
+                        kessler_face_state(k, k_lo, k_hi, rho_km1, rho_k, qp_km1, qp_k);
+
+                    const Real terminal_velocity = kessler_terminal_velocity(face_state.rho, face_state.qp);
+                    const Real donor_rho = rho_array(i,j,donor_k);
+                    const Real donor_qp = std::max(Real(0), qp_array(i,j,donor_k));
+                    const Real donor_detJ = (dJ_array) ? dJ_array(i,j,donor_k) : Real(1);
+                    // The face flux uses face rho and donor qp. The limiter uses donor rho,
+                    // donor qp, and donor detJ because it caps how much rain can leave the donor
+                    // cell in this substep.
+                    // Cap outgoing flux by the donor cell's detJ-weighted available rain water:
+                    // F * dt / dz <= rho_donor * qp_donor * detJ_donor.
+                    // This keeps compressed cells from losing more rain than they contain.
+                    fz_array(i,j,k) = kessler_limit_precip_flux(
+                        kessler_precip_flux(face_state.rho, terminal_velocity, face_state.qp),
+                        donor_rho, donor_qp, donor_detJ, coef);
+
+                    // At the top of a fine patch the rain coming in is the coarse level's
+                    // flux through that face, not one built from interpolated ghost cells
+                    if (inflow_array && inflow_array(i,j,k,inflow_flag) > Real(0.5)) {
+                        fz_array(i,j,k) = inflow_array(i,j,k,0) * inv_dt;
                     }
 
-                    qp_avg = std::max(Real(0), qp_avg);
-
-                    Real V_terminal = Real(36.34)*std::pow(rho_avg*Real(0.001)*qp_avg, Real(0.1346))*std::pow(rho_avg/Real(1.16), -myhalf); // in m/s
-
-                    // NOTE: Fz is the sedimentation flux from the advective operator.
-                    //       In the terrain-following coordinate system, the z-deriv in
-                    //       the divergence uses the normal velocity (Omega). However,
-                    //       there are no u/v compReal(1)nts to the sedimentation velocity.
-                    //       Therefore, we simply end up with a division by detJ when
-                    //       evaluating the source term: dJinv * (flux_hi - flux_lo) * dzinv.
-                    fz_array(i,j,k) = rho_avg*V_terminal*qp_avg;
+                    // Record the flux the cell update below uses, after its small-value cutoff
+                    if (!kessler_is_small_sedimentation_value(fz_array(i,j,k))) {
+                        sed_array(i,j,k,0) += fz_array(i,j,k) * dtn;
+                    }
 
                     if(k==k_lo){
-                        rain_accum_array(i,j,k) = rain_accum_array(i,j,k) + rho_avg*qp_avg*V_terminal*dtn/Real(1000.0)*Real(1000.0); // Divide by rho_water and convert to mm
+                        // Surface accumulation stores the bottom-face precipitation mass per area
+                        // increment converted to liquid-water depth.
+                        rain_accum_array(i,j,k) = rain_accum_array(i,j,k)
+                                                + kessler_rain_accumulation_increment(fz_array(i,j,k) * dtn);
                     }
                 });
 
-                // Update precip every substep
                 ParallelFor(tbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
                 {
-                    // Jacobian determinant
                     Real dJinv = (dJ_array) ? Real(1)/dJ_array(i,j,k) : Real(1);
 
-                    if(std::fabs(fz_array(i,j,k+1)) < 1e-14) fz_array(i,j,k+1) = Real(0);
-                    if(std::fabs(fz_array(i,j,k  )) < 1e-14) fz_array(i,j,k  ) = Real(0);
-                    Real dq_sed = dJinv * (Real(1)/rho_array(i,j,k)) * (fz_array(i,j,k+1) - fz_array(i,j,k)) * coef;
-                    if(std::fabs(dq_sed) < 1e-14) dq_sed = Real(0);
+                    // Threshold local face-flux copies only. Neighboring cells share fz
+                    // faces, so the cell update must not mutate fz while applying the
+                    // small-value cutoff.
+                    Real f_hi = fz_array(i,j,k+1);
+                    Real f_lo = fz_array(i,j,k  );
+
+                    if (kessler_is_small_sedimentation_value(f_hi)) {
+                        f_hi = Real(0);
+                    }
+                    if (kessler_is_small_sedimentation_value(f_lo)) {
+                        f_lo = Real(0);
+                    }
+                    Real dq_sed = kessler_sedimentation_tendency(
+                        f_hi, f_lo, rho_array(i,j,k), dJinv, coef);
+                    if (kessler_is_small_sedimentation_value(dq_sed)) {
+                        dq_sed = Real(0);
+                    }
 
                     qp_array(i,j,k) +=  dq_sed;
                     qp_array(i,j,k)  = std::max(Real(0), qp_array(i,j,k));
                 });
-            } // mfi
-        } // nsub
+            }
+        }
     }
-
 
     if (solverChoice.moisture_type == MoistureType::Kessler_NoRain) {
         if (!do_cond) { return; }
-        // get the temperature, density, theta, qt and qc from input
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for ( MFIter mfi(*tabs,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto qv_array    = mic_fab_vars[MicVar_Kess::qv]->array(mfi);
             auto qc_array    = mic_fab_vars[MicVar_Kess::qcl]->array(mfi);
@@ -268,53 +303,31 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
             auto pres_array  = mic_fab_vars[MicVar_Kess::pres]->array(mfi);
 
             auto tbx = mfi.tilebox();
-            if (tbx.smallEnd(0) == i_lo) { tbx.growLo(0,-m_real_width); }
-            if (tbx.bigEnd(0)   == i_hi) { tbx.growHi(0,-m_real_width); }
-            if (tbx.smallEnd(1) == j_lo) { tbx.growLo(1,-m_real_width); }
-            if (tbx.bigEnd(1)   == j_hi) { tbx.growHi(1,-m_real_width); }
 
-            // Expose for GPU
             Real d_fac_cond = m_fac_cond;
 
             ParallelFor(tbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
             {
                 qc_array(i,j,k) = std::max(Real(0), qc_array(i,j,k));
 
-                //------- Autoconversion/accretion
                 Real qsat, dtqsat;
-                Real dq_clwater_to_vapor, dq_vapor_to_clwater;
 
                 Real pressure = pres_array(i,j,k);
-                erf_qsatw(tabs_array(i,j,k), pressure, qsat);
-                erf_dtqsatw(tabs_array(i,j,k), pressure, dtqsat);
+                // Kessler stores pressure in mbar / hPa for the qsat helpers.
+                erf_qsatw_dtqsatw(tabs_array(i,j,k), pressure, qsat, dtqsat, sat_method);
 
-                // If there is precipitating water (i.e. rain), and the cell is not saturated
-                // then the rain water can evaporate leading to extraction of latent heat, hence
-                // reducing temperature and creating negative buoyancy
+                const KesslerSaturationAdjustment saturation_adjustment =
+                    kessler_saturation_adjustment(qv_array(i,j,k), qc_array(i,j,k), qsat, dtqsat,
+                                                  do_cond, d_fac_cond);
 
-                dq_vapor_to_clwater = Real(0);
-                dq_clwater_to_vapor = Real(0);
-
-                //Real fac = qsat*Real(4093.0)*L_v/(Cp_d*std::pow(tabs_array(i,j,k)-Real(36.0),2));
-                //Real fac = qsat*L_v*L_v/(Cp_d*R_v*tabs_array(i,j,k)*tabs_array(i,j,k));
-                Real fac = (L_v/Cp_d)*dtqsat;
-
-                // If water vapor content exceeds saturation value, then vapor condenses to water and latent heat is released, increasing temperature
-                if (qv_array(i,j,k) > qsat){
-                    dq_vapor_to_clwater = std::min(qv_array(i,j,k), (qv_array(i,j,k)-qsat)/(Real(1) + fac));
-                }
-                // If water vapor is less than the saturated value, then the cloud water can evaporate, leading to evaporative cooling and
-                // reducing temperature
-                if (qv_array(i,j,k) < qsat && qc_array(i,j,k) > Real(0)){
-                    dq_clwater_to_vapor = std::min(qc_array(i,j,k), (qsat - qv_array(i,j,k))/(Real(1) + fac));
-                }
-
-                qv_array(i,j,k) += -dq_vapor_to_clwater + dq_clwater_to_vapor;
-                qc_array(i,j,k) +=  dq_vapor_to_clwater - dq_clwater_to_vapor;
+                qv_array(i,j,k) += -saturation_adjustment.dq_vapor_to_cloud
+                                 +  saturation_adjustment.dq_cloud_to_vapor;
+                qc_array(i,j,k) +=  saturation_adjustment.dq_vapor_to_cloud
+                                 -  saturation_adjustment.dq_cloud_to_vapor;
 
                 Real theta_over_T = theta_array(i,j,k)/tabs_array(i,j,k);
-
-                theta_array(i,j,k) += theta_over_T * d_fac_cond * (dq_vapor_to_clwater - dq_clwater_to_vapor);
+                theta_array(i,j,k) += theta_over_T * d_fac_cond
+                    * (saturation_adjustment.dq_vapor_to_cloud - saturation_adjustment.dq_cloud_to_vapor);
 
                 qv_array(i,j,k) = std::max(Real(0), qv_array(i,j,k));
                 qc_array(i,j,k) = std::max(Real(0), qc_array(i,j,k));

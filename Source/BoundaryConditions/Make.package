@@ -1,9 +1,12 @@
+CEXE_sources += ERF_BoundaryConditionsInflowProfile.cpp
+CEXE_sources += ERF_InflowProfile.cpp
 CEXE_sources += ERF_BoundaryConditionsXvel.cpp
 CEXE_sources += ERF_BoundaryConditionsYvel.cpp
 CEXE_sources += ERF_BoundaryConditionsZvel.cpp
 CEXE_sources += ERF_BoundaryConditionsCons.cpp
 CEXE_sources += ERF_BoundaryConditionsBaseState.cpp
 CEXE_sources += ERF_BoundaryConditionsBndryReg.cpp
+CEXE_sources += ERF_BoundaryConditionsRealbdy.cpp
 
 CEXE_headers += ERF_SurfaceLayer.H
 CEXE_sources += ERF_SurfaceLayer.cpp
@@ -16,6 +19,7 @@ CEXE_sources += ERF_FillPatcher.cpp
 
 CEXE_sources += ERF_PhysBCFunct.cpp
 CEXE_headers += ERF_PhysBCFunct.H
+CEXE_headers += ERF_InflowProfile.H
 CEXE_headers += ERF_FillPatcher.H
 
 CEXE_headers += ERF_TimeInterpolatedData.H
@@ -23,4 +27,9 @@ CEXE_headers += ERF_TimeInterpolatedData.H
 CEXE_headers += ERF_MOSTAverage.H
 CEXE_sources += ERF_MOSTAverage.cpp
 
+CEXE_headers += ERF_MOSTUtils.H
 CEXE_headers += ERF_MOSTStress.H
+
+CEXE_headers += ERF_SurfaceModel.H
+CEXE_sources += ERF_SurfaceModel.cpp
+CEXE_headers += ERF_BndryPlaneIndex.H

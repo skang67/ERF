@@ -1,9 +1,100 @@
 AMREX_HOME ?= $(ERF_HOME)/Submodules/AMReX
-EKAT_HOME  ?= $(ERF_HOME)/Submodules/ekat/build/install
-EAMXX_HOME ?= $(ERF_HOME)/external/E3SM/components/eamxx/src
+
+ERF_ABS_HOME := $(abspath $(ERF_HOME))
+
+# Kokkos policy (RRTMGP is written in Kokkos):
+# - If ERF_KOKKOS_HOME is not supplied by the including GNUmakefile, the environment,
+#   or the command line, assume ERF should use the bundled Kokkos submodule and
+#   build/install it under Submodules/kokkos when Kokkos is needed. The bundled
+#   build and install directories are keyed by the Kokkos backend selection
+#   (see ERF_KOKKOS_CONFIG_TAG below), so configurations that disagree about a
+#   backend do not share, overwrite, or silently reuse one another's install.
+# - If ERF_KOKKOS_HOME is supplied, assume it points at a usable Kokkos install
+#   and do not rebuild it unless ERF_BUILD_KOKKOS=TRUE is explicitly requested.
+#   The generic KOKKOS_HOME, which shells and HPC modules often set, is not read.
+# - ERF_KOKKOS_INSTALL_LIBDIR defaults to lib, but can be set to lib64 or another
+#   install libdir on systems with a different CMake layout.
+# - ERF_KOKKOS_BUILD_JOBS (default 4) is the number of parallel jobs for building the
+#   bundled Kokkos.  Compiling Kokkos with nvcc takes a lot of memory per
+#   job, and an unbounded build can exhaust a workstation's memory.
+# - With USE_CUDA=TRUE, NVCC_WRAPPER_DEFAULT_COMPILER is the host compiler of
+#   Kokkos' nvcc_wrapper for the Kokkos build. It defaults to mpicxx (CC
+#   under the Cray PE), and must be an MPI C++ wrapper, never nvcc.
+#
+# The config-dependent paths are derived after the Make.defs include, where the
+# USE_* backend switches and COMP have been normalized.
+ifeq ($(origin ERF_KOKKOS_HOME), undefined)
+  ERF_KOKKOS_HOME_IS_DEFAULT := TRUE
+  ERF_BUILD_KOKKOS ?= TRUE
+else
+  ERF_KOKKOS_HOME_IS_DEFAULT := FALSE
+  ERF_BUILD_KOKKOS ?= FALSE
+endif
+
+ERF_KOKKOS_SOURCE_DIR ?= $(ERF_ABS_HOME)/Submodules/kokkos
+ERF_KOKKOS_INSTALL_LIBDIR ?= lib
+
+# ERF used to get Kokkos through EKAT, and the EKAT_* build variables are gone.
+# Stop rather than silently ignore a GNUmakefile or command line that still
+# sets them; one that only comes from the environment may be meant for another
+# code, so it gets a warning.
+erf_old_ekat_vars := EKAT_HOME BUILD_EKAT EKAT_SOURCE_DIR EKAT_INSTALL_LIBDIR EKAT_BUILD_JOBS \
+  EKAT_BUILD_DIR EKAT_LIB_DIR EKAT_EXTRA_CMAKE_FLAGS
+erf_old_ekat_hint := ERF no longer uses EKAT; use the KOKKOS_ equivalent (EKAT_HOME -> ERF_KOKKOS_HOME, \
+  BUILD_EKAT -> ERF_BUILD_KOKKOS, EKAT_* -> KOKKOS_*). ERF_KOKKOS_HOME must point at a plain Kokkos install
+erf_old_ekat_set := $(strip $(foreach v,$(erf_old_ekat_vars),$(if $(filter file command line override,$(origin $(v))),$(v))))
+erf_old_ekat_env := $(strip $(foreach v,$(erf_old_ekat_vars),$(if $(filter environment%,$(origin $(v))),$(v))))
+ifneq ($(erf_old_ekat_set),)
+  $(error $(erf_old_ekat_set) set: $(erf_old_ekat_hint))
+endif
+ifneq ($(erf_old_ekat_env),)
+  $(warning $(erf_old_ekat_env) in the environment ignored: $(erf_old_ekat_hint))
+endif
+
+# Map an AMReX-style TRUE/FALSE switch onto a CMake ON/OFF value.
+erf_bool_onoff = $(if $(filter TRUE,$(1)),ON,OFF)
+
+# The EAMxx SHOC has been removed; native SHOC (erf.pbl_type = NATIVE_SHOC) is always built
+ifneq ($(filter TRUE,$(USE_EAMXX_SHOC) $(USE_SHOC)),)
+  $(error USE_EAMXX_SHOC and USE_SHOC are no longer available: the EAMxx SHOC has been removed. Native SHOC needs no build option; select it with erf.pbl_type = NATIVE_SHOC)
+endif
+
+# Normalize feature dependencies before Make.defs and Make.package includes.
+# GNUmakefile remains the user-facing switchboard; this block only enforces
+# dependencies that are required by selected features. The overrides are
+# intentional so contradictory command-line settings such as
+# USE_RRTMGP=TRUE USE_KOKKOS=FALSE do not create an inconsistent build graph.
+#
+# Noah-MP and RRTMGP are independent, matching the CMake options: Noah-MP needs
+# only NetCDF, and runs against whichever radiation model is selected, either
+# RRTMGP or the two-stream scheme.
+#
+# RRTMGP radiation itself needs only NetCDF: every build with USE_NETCDF=TRUE has
+# its AMReX backend (erf.rrtmgp_backend = amrex). USE_RRTMGP=TRUE adds its Kokkos
+# backend, the RRTMGP library, and with it Kokkos.
+ifeq ($(USE_NOAHMP), TRUE)
+  override USE_NETCDF = TRUE
+endif
+ifeq ($(USE_RRTMGP), TRUE)
+  override USE_KOKKOS = TRUE
+  override USE_NETCDF = TRUE
+endif
+# ERF builds for at most one parallel backend at a time, so selecting more than
+# one is rejected instead of configured. Unlike the implied options above, this
+# is a contradiction between switches the user set deliberately and there is no
+# correct way to resolve it by overriding one of them. The CMake build applies
+# the same rule to the matching ERF_ENABLE_* options.
+ERF_BACKENDS_ENABLED := $(strip \
+  $(if $(filter TRUE,$(USE_OMP)),USE_OMP) \
+  $(if $(filter TRUE,$(USE_CUDA)),USE_CUDA) \
+  $(if $(filter TRUE,$(USE_HIP)),USE_HIP) \
+  $(if $(filter TRUE,$(USE_SYCL)),USE_SYCL))
+ifeq ($(filter 0 1,$(words $(ERF_BACKENDS_ENABLED))),)
+  $(error At most one of USE_OMP, USE_CUDA, USE_HIP, USE_SYCL may be TRUE; got $(ERF_BACKENDS_ENABLED))
+endif
 
 # Default is no Fortran build unless an explicit Fortran bridge/model is enabled.
-# Keep this TRUE when USE_MORR_FORT and USE_WSM6_FORT are both unset.
+# Keep this TRUE when USE_MORR_FORT, USE_WSM6_FORT and USE_WDM6_FORT are unset.
 BL_NO_FORT = TRUE
 ifeq ($(USE_MORR_FORT), TRUE)
 DEFINES += -DERF_USE_MORR_FORT
@@ -12,6 +103,20 @@ endif
 ifeq ($(USE_WSM6_FORT), TRUE)
 DEFINES += -DERF_USE_WSM6_FORT
 BL_NO_FORT = FALSE
+endif
+ifeq ($(USE_WDM6_FORT), TRUE)
+DEFINES += -DERF_USE_WDM6_FORT
+BL_NO_FORT = FALSE
+endif
+
+# Mirrors the ERF_WDM6_F32_LITERALS CMake option, which defaults ON. The WDM6
+# Fortran parameters carry no kind suffix, so as compiled they hold float32
+# values, and reproducing that in the native path is what keeps the two paths in
+# agreement. Read the LITERAL PRECISION CONTRACT comment in
+# Source/Microphysics/WDM6/ERF_WDM6.H before changing this.
+USE_WDM6_F32_LITERALS ?= TRUE
+ifeq ($(USE_WDM6_F32_LITERALS), TRUE)
+DEFINES += -DERF_WDM6_F32_LITERALS
 endif
 
 ifeq ($(USE_CUDA), TRUE)
@@ -28,6 +133,49 @@ USE_EB = TRUE
 
 include $(AMREX_HOME)/Tools/GNUMake/Make.defs
 
+# Mirrors the CMake guard: the WDM6 Fortran bridge is double-precision only.
+# PRECISION is normalized by Make.defs, so this has to come after the include.
+ifeq ($(USE_WDM6_FORT), TRUE)
+  ifneq ($(PRECISION), DOUBLE)
+    $(error USE_WDM6_FORT requires PRECISION=DOUBLE because the WDM6 Fortran bridge is double-precision only)
+  endif
+endif
+
+# Key the bundled Kokkos build and install trees by the configuration that
+# is actually baked into the installed Kokkos headers: the compiler and the set
+# of enabled backends. If a single fixed install were shared by every
+# configuration, then since build_kokkos below skips the CMake configure
+# whenever an install is already present, once a USE_CUDA=TRUE build had
+# populated it a later USE_CUDA=FALSE build in the same source tree would compile
+# against Kokkos headers that #define KOKKOS_ENABLE_CUDA using a host compiler
+# that never defines __CUDACC__, which Kokkos_Setup_Cuda.hpp rejects outright.
+# The CMake build avoids this by configuring Kokkos inside each build directory;
+# keying the paths here gives the GNU Make build the same isolation.
+ERF_KOKKOS_CONFIG_TAG := $(if $(strip $(COMP)),$(strip $(COMP)),unknown-comp)
+ifeq ($(USE_MPI), TRUE)
+  ERF_KOKKOS_CONFIG_TAG := $(ERF_KOKKOS_CONFIG_TAG).MPI
+endif
+ifeq ($(USE_OMP), TRUE)
+  ERF_KOKKOS_CONFIG_TAG := $(ERF_KOKKOS_CONFIG_TAG).OMP
+endif
+ifeq ($(USE_CUDA), TRUE)
+  ERF_KOKKOS_CONFIG_TAG := $(ERF_KOKKOS_CONFIG_TAG).CUDA
+endif
+ifeq ($(USE_HIP), TRUE)
+  ERF_KOKKOS_CONFIG_TAG := $(ERF_KOKKOS_CONFIG_TAG).HIP
+endif
+ifeq ($(USE_SYCL), TRUE)
+  ERF_KOKKOS_CONFIG_TAG := $(ERF_KOKKOS_CONFIG_TAG).SYCL
+endif
+
+ERF_DEFAULT_KOKKOS_HOME := $(ERF_KOKKOS_SOURCE_DIR)/build/$(ERF_KOKKOS_CONFIG_TAG)/install
+ifeq ($(ERF_KOKKOS_HOME_IS_DEFAULT), TRUE)
+  ERF_KOKKOS_HOME := $(ERF_DEFAULT_KOKKOS_HOME)
+endif
+ERF_KOKKOS_BUILD_DIR ?= $(ERF_KOKKOS_SOURCE_DIR)/build/$(ERF_KOKKOS_CONFIG_TAG)
+ERF_KOKKOS_INSTALL_PREFIX := $(abspath $(ERF_KOKKOS_HOME))
+ERF_KOKKOS_LIB_DIR ?= $(ERF_KOKKOS_INSTALL_PREFIX)/$(ERF_KOKKOS_INSTALL_LIBDIR)
+
 EBASE = ERF
 ifeq ($(USE_NETCDF), TRUE)
   USERSuffix := $(USERSuffix).NC
@@ -38,8 +186,11 @@ endif
 ifeq ($(USE_FFT), TRUE)
   USERSuffix := $(USERSuffix).FFT
 endif
-ifeq ($(USE_RADIATION), TRUE)
-  USERSuffix := $(USERSuffix).RAD
+ifeq ($(USE_NOAHMP), TRUE)
+  USERSuffix := $(USERSuffix).NMP
+endif
+ifeq ($(USE_RRTMGP), TRUE)
+  USERSuffix := $(USERSuffix).RRTMGP
 endif
 
 ERF_SOURCE_DIR = $(ERF_HOME)/Source
@@ -72,6 +223,16 @@ include $(ERF_INIT_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_INIT_DIR)
 INCLUDE_LOCATIONS += $(ERF_INIT_DIR)
 
+ERF_IBSEB_DIR = $(ERF_SOURCE_DIR)/ImmersedBoundarySEB
+include $(ERF_IBSEB_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_IBSEB_DIR)
+INCLUDE_LOCATIONS += $(ERF_IBSEB_DIR)
+
+ERF_OBSNUDGING_DIR = $(ERF_SOURCE_DIR)/ObsNudging
+include $(ERF_OBSNUDGING_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_OBSNUDGING_DIR)
+INCLUDE_LOCATIONS += $(ERF_OBSNUDGING_DIR)
+
 ERF_DATA_DIR = $(ERF_SOURCE_DIR)/DataStructs
 include $(ERF_DATA_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_DATA_DIR)
@@ -82,15 +243,25 @@ include $(ERF_SOLVERS_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_SOLVERS_DIR)
 INCLUDE_LOCATIONS += $(ERF_SOLVERS_DIR)
 
-ERF_UTIL_DIR = $(ERF_SOURCE_DIR)/Utils
-include $(ERF_UTIL_DIR)/Make.package
-VPATH_LOCATIONS   += $(ERF_UTIL_DIR)
-INCLUDE_LOCATIONS += $(ERF_UTIL_DIR)
+ERF_REFINE_DIR = $(ERF_SOURCE_DIR)/Refinement
+include $(ERF_REFINE_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_REFINE_DIR)
+INCLUDE_LOCATIONS += $(ERF_REFINE_DIR)
 
 ERF_PHYSICS_DIR = $(ERF_SOURCE_DIR)/PhysicsInterfaces
 include $(ERF_PHYSICS_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_PHYSICS_DIR)
 INCLUDE_LOCATIONS += $(ERF_PHYSICS_DIR)
+
+ERF_UTIL_DIR = $(ERF_SOURCE_DIR)/Utils
+include $(ERF_UTIL_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_UTIL_DIR)
+INCLUDE_LOCATIONS += $(ERF_UTIL_DIR)
+
+ERF_AUXILIARY_STATE_DIR = $(ERF_SOURCE_DIR)/AuxiliaryState
+include $(ERF_AUXILIARY_STATE_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_AUXILIARY_STATE_DIR)
+INCLUDE_LOCATIONS += $(ERF_AUXILIARY_STATE_DIR)
 
 ifeq ($(USE_PARTICLES),TRUE)
 ERF_PARTICLES_DIR = $(ERF_SOURCE_DIR)/Particles
@@ -99,6 +270,7 @@ VPATH_LOCATIONS   += $(ERF_PARTICLES_DIR)
 INCLUDE_LOCATIONS += $(ERF_PARTICLES_DIR)
 endif
 
+ERF_PROBLEM_DIR ?= $(CURDIR)
 include $(ERF_PROBLEM_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_PROBLEM_DIR)
 INCLUDE_LOCATIONS += $(ERF_PROBLEM_DIR)
@@ -123,10 +295,20 @@ include $(ERF_IO_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_IO_DIR)
 INCLUDE_LOCATIONS += $(ERF_IO_DIR)
 
+ERF_DIAGNOSTICS_DIR = $(ERF_SOURCE_DIR)/Diagnostics
+include $(ERF_DIAGNOSTICS_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_DIAGNOSTICS_DIR)
+INCLUDE_LOCATIONS += $(ERF_DIAGNOSTICS_DIR)
+
 ERF_MOISTURE_DIR = $(ERF_SOURCE_DIR)/Microphysics
 include $(ERF_MOISTURE_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_MOISTURE_DIR)
 INCLUDE_LOCATIONS += $(ERF_MOISTURE_DIR)
+
+ERF_MOISTURE_SBM_DIR = $(ERF_SOURCE_DIR)/Microphysics/SBM
+include $(ERF_MOISTURE_SBM_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_MOISTURE_SBM_DIR)
+INCLUDE_LOCATIONS += $(ERF_MOISTURE_SBM_DIR)
 
 ERF_MOISTURE_NULL_DIR = $(ERF_SOURCE_DIR)/Microphysics/Null
 include $(ERF_MOISTURE_NULL_DIR)/Make.package
@@ -153,15 +335,127 @@ include $(ERF_MOISTURE_WSM6_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_MOISTURE_WSM6_DIR)
 INCLUDE_LOCATIONS += $(ERF_MOISTURE_WSM6_DIR)
 
+ERF_MOISTURE_WDM6_DIR = $(ERF_SOURCE_DIR)/Microphysics/WDM6
+include $(ERF_MOISTURE_WDM6_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_MOISTURE_WDM6_DIR)
+INCLUDE_LOCATIONS += $(ERF_MOISTURE_WDM6_DIR)
+
+# Shared Fortran support modules. module_libmassv, mp_radar and
+# module_model_constants exist as byte-identical copies under WSM6, WDM6 and
+# Morrison, so each basename is listed exactly once here and left out of the
+# per-scheme Make.package files. Listing one twice would compile the module
+# twice into a single target. VPATH resolves each name against the microphysics
+# directories above, so the copy that gets built is whichever comes first.
+ifneq ($(filter TRUE,$(USE_WSM6_FORT) $(USE_WDM6_FORT)),)
+  F90EXE_sources += ERF_module_libmassv.F90
+  F90EXE_sources += ERF_mp_radar.F90
+endif
+ifneq ($(filter TRUE,$(USE_MORR_FORT) $(USE_WDM6_FORT)),)
+  F90EXE_sources += ERF_module_model_constants.F90
+endif
+
+# Any Fortran in the build: the exit trap in main.cpp flushes the Fortran units
+# before it ends the process (Source/Utils/ERF_FlushFortranUnits.F90).
+ifneq ($(filter TRUE,$(USE_MORR_FORT) $(USE_WSM6_FORT) $(USE_WDM6_FORT) $(USE_NOAHMP)),)
+  F90EXE_sources += ERF_FlushFortranUnits.F90
+  DEFINES += -DERF_HAS_FORTRAN
+endif
+
 ERF_MOISTURE_SATADJ_DIR = $(ERF_SOURCE_DIR)/Microphysics/SatAdj
 include $(ERF_MOISTURE_SATADJ_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_MOISTURE_SATADJ_DIR)
 INCLUDE_LOCATIONS += $(ERF_MOISTURE_SATADJ_DIR)
 
+ERF_MOISTURE_MNOC_DIR = $(ERF_SOURCE_DIR)/Microphysics/MoistNoCondensation
+include $(ERF_MOISTURE_MNOC_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_MOISTURE_MNOC_DIR)
+INCLUDE_LOCATIONS += $(ERF_MOISTURE_MNOC_DIR)
+
 ERF_MOISTURE_SUPERDROPLETSMOIST_DIR = $(ERF_SOURCE_DIR)/Microphysics/SuperDropletsMoist
 include $(ERF_MOISTURE_SUPERDROPLETSMOIST_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_MOISTURE_SUPERDROPLETSMOIST_DIR)
 INCLUDE_LOCATIONS += $(ERF_MOISTURE_SUPERDROPLETSMOIST_DIR)
+
+# The surface-coupling layer the fire and the flood couplings share
+ifneq ($(filter TRUE,$(USE_FIRE) $(USE_FLOOD)),)
+    ERF_SURFACE_COUPLING_DIR = $(ERF_SOURCE_DIR)/SurfaceCoupling
+    include $(ERF_SURFACE_COUPLING_DIR)/Make.package
+    VPATH_LOCATIONS   += $(ERF_SURFACE_COUPLING_DIR)
+    INCLUDE_LOCATIONS += $(ERF_SURFACE_COUPLING_DIR)
+endif
+
+# The fire coupling (atmosphere side); fire engines plug into it. Each
+# directory in FIRE_HOME (one or more, space separated) is a fire engine
+# directory with its own Make.package; FIRE_ENGINE_DIR holds the directory
+# while its Make.package is read.
+ifeq ($(USE_FIRE), TRUE)
+    DEFINES += -DERF_USE_FIRE
+    ERF_FIRE_COUPLING_DIR = $(ERF_SOURCE_DIR)/FireCoupling
+    include $(ERF_FIRE_COUPLING_DIR)/Make.package
+    VPATH_LOCATIONS   += $(ERF_FIRE_COUPLING_DIR)
+    INCLUDE_LOCATIONS += $(ERF_FIRE_COUPLING_DIR)
+    $(foreach d,$(FIRE_HOME),$(if $(wildcard $(d)/Make.package),,$(error FIRE_HOME: $(d) has no Make.package)))
+    $(foreach d,$(FIRE_HOME),$(eval FIRE_ENGINE_DIR := $(abspath $(d)))$(eval include $(FIRE_ENGINE_DIR)/Make.package)$(eval VPATH_LOCATIONS += $(FIRE_ENGINE_DIR))$(eval INCLUDE_LOCATIONS += $(FIRE_ENGINE_DIR)))
+else ifneq ($(strip $(FIRE_HOME)),)
+    $(error FIRE_HOME is set but USE_FIRE is not TRUE)
+endif
+
+# The flood coupling (atmosphere side); flood engines plug into it. Each
+# directory in FLOOD_HOME (one or more, space separated) is a flood engine
+# directory with its own Make.package; FLOOD_ENGINE_DIR holds the directory
+# while its Make.package is read.
+ifeq ($(USE_FLOOD), TRUE)
+    DEFINES += -DERF_USE_FLOOD
+    ERF_FLOOD_COUPLING_DIR = $(ERF_SOURCE_DIR)/FloodCoupling
+    include $(ERF_FLOOD_COUPLING_DIR)/Make.package
+    VPATH_LOCATIONS   += $(ERF_FLOOD_COUPLING_DIR)
+    INCLUDE_LOCATIONS += $(ERF_FLOOD_COUPLING_DIR)
+    $(foreach d,$(FLOOD_HOME),$(if $(wildcard $(d)/Make.package),,$(error FLOOD_HOME: $(d) has no Make.package)))
+    $(foreach d,$(FLOOD_HOME),$(eval FLOOD_ENGINE_DIR := $(abspath $(d)))$(eval include $(FLOOD_ENGINE_DIR)/Make.package)$(eval VPATH_LOCATIONS += $(FLOOD_ENGINE_DIR))$(eval INCLUDE_LOCATIONS += $(FLOOD_ENGINE_DIR)))
+else ifneq ($(strip $(FLOOD_HOME)),)
+    $(error FLOOD_HOME is set but USE_FLOOD is not TRUE)
+endif
+
+# The dust coupling (atmosphere side); dust models plug into it. Its
+# NUM_DUST_SCALARS passive scalars (1 by default) sit in the conserved state
+# after the base scalar. Each directory in DUST_HOME (one or more, space
+# separated) is a dust model directory with its own Make.package, compiled in
+# as the fire engines of FIRE_HOME are.
+ifeq ($(USE_DUST), TRUE)
+    NUM_DUST_SCALARS ?= 1
+    ifeq ($(shell echo '$(NUM_DUST_SCALARS)' | grep -E '^[1-9][0-9]*$$'),)
+        $(error NUM_DUST_SCALARS = '$(NUM_DUST_SCALARS)' must be a positive integer)
+    endif
+    DEFINES += -DERF_USE_DUST -DERF_NUM_DUST_SCALARS=$(NUM_DUST_SCALARS)
+    ERF_DUST_COUPLING_DIR = $(ERF_SOURCE_DIR)/DustCoupling
+    include $(ERF_DUST_COUPLING_DIR)/Make.package
+    VPATH_LOCATIONS   += $(ERF_DUST_COUPLING_DIR)
+    INCLUDE_LOCATIONS += $(ERF_DUST_COUPLING_DIR)
+    $(foreach d,$(DUST_HOME),$(if $(wildcard $(d)/Make.package),,$(error DUST_HOME: $(d) has no Make.package)))
+    $(foreach d,$(DUST_HOME),$(eval DUST_MODEL_DIR := $(abspath $(d)))$(eval include $(DUST_MODEL_DIR)/Make.package)$(eval VPATH_LOCATIONS += $(DUST_MODEL_DIR))$(eval INCLUDE_LOCATIONS += $(DUST_MODEL_DIR)))
+else ifneq ($(strip $(DUST_HOME)),)
+    $(error DUST_HOME is set but USE_DUST is not TRUE)
+endif
+
+# The actuator core and the structure coupling for bodies in the flow
+# (Source/MovingBodies/Core, Source/MovingBodies/Coupling). Each directory in
+# STRUCTURE_HOME (one or more, space separated) is a structure model with its
+# own Make.package, compiled in as the fire engines of FIRE_HOME are.
+ifeq ($(USE_MOVING_BODIES), TRUE)
+    DEFINES += -DERF_USE_MOVING_BODIES
+    ERF_MOVING_BODIES_CORE_DIR = $(ERF_SOURCE_DIR)/MovingBodies/Core
+    include $(ERF_MOVING_BODIES_CORE_DIR)/Make.package
+    VPATH_LOCATIONS   += $(ERF_MOVING_BODIES_CORE_DIR)
+    INCLUDE_LOCATIONS += $(ERF_MOVING_BODIES_CORE_DIR)
+    ERF_STRUCTURE_COUPLING_DIR = $(ERF_SOURCE_DIR)/MovingBodies/Coupling
+    include $(ERF_STRUCTURE_COUPLING_DIR)/Make.package
+    VPATH_LOCATIONS   += $(ERF_STRUCTURE_COUPLING_DIR)
+    INCLUDE_LOCATIONS += $(ERF_STRUCTURE_COUPLING_DIR)
+    $(foreach d,$(STRUCTURE_HOME),$(if $(wildcard $(d)/Make.package),,$(error STRUCTURE_HOME: $(d) has no Make.package)))
+    $(foreach d,$(STRUCTURE_HOME),$(eval STRUCTURE_MODEL_DIR := $(abspath $(d)))$(eval include $(STRUCTURE_MODEL_DIR)/Make.package)$(eval VPATH_LOCATIONS += $(STRUCTURE_MODEL_DIR))$(eval INCLUDE_LOCATIONS += $(STRUCTURE_MODEL_DIR)))
+else ifneq ($(strip $(STRUCTURE_HOME)),)
+    $(error STRUCTURE_HOME is set but USE_MOVING_BODIES is not TRUE)
+endif
 
 # If using windfarm parametrization, then compile all models and choose
 # at runtime from the inputs
@@ -204,9 +498,11 @@ ifeq ($(USE_FFT),TRUE)
     DEFINES += -DERF_USE_FFT
 endif
 
-ifeq ($(USE_WW3_COUPLING), TRUE)
-    DEFINES += -DERF_USE_WW3_COUPLING
-endif
+# The ERF side of the coupling to a wave model, which a driver (COASTER) runs
+ERF_COUPLING_DIR = $(ERF_SOURCE_DIR)/Coupling
+include $(ERF_COUPLING_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_COUPLING_DIR)
+INCLUDE_LOCATIONS += $(ERF_COUPLING_DIR)
 
 ERF_LSM_DIR = $(ERF_SOURCE_DIR)/LandSurfaceModel
 include $(ERF_LSM_DIR)/Make.package
@@ -223,10 +519,21 @@ include $(ERF_LSM_SLM_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_LSM_SLM_DIR)
 INCLUDE_LOCATIONS += $(ERF_LSM_SLM_DIR)
 
-ERF_LSM_MM5_DIR = $(ERF_SOURCE_DIR)/LandSurfaceModel/MM5
-include $(ERF_LSM_MM5_DIR)/Make.package
-VPATH_LOCATIONS   += $(ERF_LSM_MM5_DIR)
-INCLUDE_LOCATIONS += $(ERF_LSM_MM5_DIR)
+ERF_LSM_FORCE_RESTORE_DIR = $(ERF_SOURCE_DIR)/LandSurfaceModel/ForceRestore
+include $(ERF_LSM_FORCE_RESTORE_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_LSM_FORCE_RESTORE_DIR)
+INCLUDE_LOCATIONS += $(ERF_LSM_FORCE_RESTORE_DIR)
+
+ERF_URBAN_DIR = $(ERF_SOURCE_DIR)/UrbanModel
+include $(ERF_URBAN_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_URBAN_DIR)
+INCLUDE_LOCATIONS += $(ERF_URBAN_DIR)
+
+ERF_URBAN_NULL_DIR = $(ERF_SOURCE_DIR)/UrbanModel/Null
+include $(ERF_URBAN_NULL_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_URBAN_NULL_DIR)
+INCLUDE_LOCATIONS += $(ERF_URBAN_NULL_DIR)
+
 
 ERF_MATPROP_DIR = $(ERF_SOURCE_DIR)/MaterialProperties
 include $(ERF_MATPROP_DIR)/Make.package
@@ -235,162 +542,140 @@ INCLUDE_LOCATIONS += $(ERF_MATPROP_DIR)
 
 # If using Noah-MP model, then compile relevant source and headers
 ifeq ($(USE_NOAHMP), TRUE)
-  ifneq ($(USE_NETCDF), TRUE)
-    $(error USE_NETCDF must be true for using NOAH-MP interface)
+  DEFINES   += -DERF_USE_NOAHMP
+
+  ifneq ($(PRECISION),FLOAT)
+    DEFINES               += -DDOUBLE_PREC
+    NOAHMP_PRECISION_FLAG := -DDOUBLE_PREC
   else
-    DEFINES   += -DERF_USE_NOAHMP
-
-    # Try netcdf-fortran => netcdf-fortran_parallel
-    has_netcdf_fortran := $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --exists netcdf-fortran 2>/dev/null; echo $$?)
-    ifeq ($(has_netcdf_fortran),0)
-      includes  += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --cflags netcdf-fortran)
-      LIBRARIES += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --libs netcdf-fortran)
-    else
-      has_netcdf_fortran_parallel := $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --exists netcdf-fortran_parallel 2>/dev/null; echo $$?)
-      ifeq ($(has_netcdf_fortran_parallel),0)
-        includes  += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --cflags netcdf-fortran_parallel)
-        LIBRARIES += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --libs netcdf-fortran_parallel)
-      else
-        $(error NetCDF Fortran not found. Tried netcdf-fortran and netcdf-fortran_parallel)
-      endif
-    endif
-
-    NOAHMP_HOME ?= $(ERF_HOME)/Submodules/Noah-MP
-
-    VPATH_LOCATIONS   += $(NOAHMP_HOME)/drivers/erf
-    INCLUDE_LOCATIONS += $(NOAHMP_HOME)/drivers/erf
-    INCLUDE_LOCATIONS += $(NOAHMP_HOME)/drivers/erf/include
-
-    ERF_LSM_NOAHMP_DIR = $(ERF_SOURCE_DIR)/LandSurfaceModel/Noah-MP
-    include $(ERF_LSM_NOAHMP_DIR)/Make.package
-    VPATH_LOCATIONS   += $(ERF_LSM_NOAHMP_DIR)
-    INCLUDE_LOCATIONS += $(ERF_LSM_NOAHMP_DIR)
-
-    LIBRARY_LOCATIONS += $(NOAHMP_HOME)/drivers/erf/lib
-    LIBRARIES += -lnoahmp
+    NOAHMP_PRECISION_FLAG :=
   endif
+
+  # pkg-config wrappers for the netCDF probes. Environment is set inline on the
+  # command because GNU Make < 4.4 does not pass `export`ed variables to $(shell).
+  ERF_PKG_CONFIG := $(if $(MPICH_DIR),PKG_CONFIG_PATH="$(MPICH_DIR)/lib/pkgconfig:$$PKG_CONFIG_PATH") pkg-config
+
+  # Keep system -I dirs for the Fortran probe: gfortran does not search
+  # /usr/include for .mod files, so a dropped -I/usr/include loses netcdf.mod.
+  ERF_PKG_CONFIG_F := PKG_CONFIG_ALLOW_SYSTEM_CFLAGS=1 $(ERF_PKG_CONFIG)
+
+  # Try netcdf-fortran => netcdf-fortran_parallel. The Fortran include flags are
+  # captured in NETCDF_FORTRAN_CFLAGS rather than appended straight to `includes`
+  # so that the Noah-MP sub-make (below) can be handed the very same flags. If the
+  # Noah-MP Fortran sources are compiled against a different netCDF-Fortran install
+  # than the one we link against, the mangled module symbols still resolve and the
+  # link succeeds -- but the procedure signatures disagree, and calls arrive with
+  # their arguments (including the hidden character lengths) in the wrong slots.
+  ifeq ($(shell $(ERF_PKG_CONFIG_F) --exists netcdf-fortran 2>/dev/null; echo $$?),0)
+    NETCDF_FORTRAN_PKG := netcdf-fortran
+  else ifeq ($(shell $(ERF_PKG_CONFIG_F) --exists netcdf-fortran_parallel 2>/dev/null; echo $$?),0)
+    NETCDF_FORTRAN_PKG := netcdf-fortran_parallel
+  else
+    $(error NetCDF Fortran not found. Tried netcdf-fortran and netcdf-fortran_parallel; set PKG_CONFIG_PATH to the directory holding netcdf-fortran.pc)
+  endif
+
+  NETCDF_FORTRAN_CFLAGS := $(shell $(ERF_PKG_CONFIG_F) --cflags $(NETCDF_FORTRAN_PKG))
+  LIBRARIES             += $(shell $(ERF_PKG_CONFIG) --libs $(NETCDF_FORTRAN_PKG))
+
+  includes += $(NETCDF_FORTRAN_CFLAGS)
+
+  # Hand the sub-make exactly what pkg-config told us, even when that is the empty
+  # string: pkg-config omits include directories the compiler already searches, so
+  # an install under /usr legitimately yields no -I flags. Passing an empty
+  # NETCDF_INCFLAGS= is the correct answer there -- leaving the override off would
+  # let the sub-make fall back to whichever nf-config happens to be first on PATH,
+  # which is the mixed-install mismatch we are trying to prevent. We only get here
+  # if one of the two pkg-config probes above succeeded.
+  NOAHMP_SUBMAKE_NETCDF := NETCDF_INCFLAGS="$(NETCDF_FORTRAN_CFLAGS)"
+
+  NOAHMP_HOME ?= $(ERF_HOME)/Submodules/Noah-MP
+
+  VPATH_LOCATIONS   += $(NOAHMP_HOME)/drivers/erf
+  INCLUDE_LOCATIONS += $(NOAHMP_HOME)/drivers/erf
+  INCLUDE_LOCATIONS += $(NOAHMP_HOME)/drivers/erf/include
+
+  ERF_LSM_NOAHMP_DIR = $(ERF_SOURCE_DIR)/LandSurfaceModel/Noah-MP
+  include $(ERF_LSM_NOAHMP_DIR)/Make.package
+  VPATH_LOCATIONS   += $(ERF_LSM_NOAHMP_DIR)
+  INCLUDE_LOCATIONS += $(ERF_LSM_NOAHMP_DIR)
+
+  LIBRARY_LOCATIONS += $(NOAHMP_HOME)/drivers/erf/lib
+  LIBRARIES += -lnoahmp -lgfortran -lquadmath -lnetcdff
 endif
 
-ERF_RAD_DIR = $(ERF_SOURCE_DIR)/PhysicsInterfaces/Radiation
+ERF_RAD_DIR = $(ERF_SOURCE_DIR)/Radiation
 include $(ERF_RAD_DIR)/Make.package
 VPATH_LOCATIONS   += $(ERF_RAD_DIR)
 INCLUDE_LOCATIONS += $(ERF_RAD_DIR)
 
-# If using RRTMGP Radiation, compile relevant source and headers
+# RRTMGP radiation reads its lookup tables with netCDF, so it is only built with it
+ifeq ($(USE_NETCDF), TRUE)
+ERF_RAD_RRTMGP_DIR = $(ERF_SOURCE_DIR)/Radiation/RRTMGP
+include $(ERF_RAD_RRTMGP_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_RAD_RRTMGP_DIR)
+INCLUDE_LOCATIONS += $(ERF_RAD_RRTMGP_DIR)
+endif
+
+ERF_RAD_SIMPLE_DIR = $(ERF_SOURCE_DIR)/Radiation/Simple
+include $(ERF_RAD_SIMPLE_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_RAD_SIMPLE_DIR)
+INCLUDE_LOCATIONS += $(ERF_RAD_SIMPLE_DIR)
+
+ERF_RADIATION_DIR = $(ERF_SOURCE_DIR)/Radiation/TwoStream
+include $(ERF_RADIATION_DIR)/Make.package
+VPATH_LOCATIONS   += $(ERF_RADIATION_DIR)
+INCLUDE_LOCATIONS += $(ERF_RADIATION_DIR)
+
+# If using the RRTMGP library (the Kokkos backend of RRTMGP radiation), compile its
+# source and headers
 ifeq ($(USE_RRTMGP), TRUE)
 
-  USE_KOKKOS = TRUE
-  USE_NETCDF = TRUE
+  DEFINES += -DERF_USE_RRTMGP
+  DEFINES += -DRRTMGP_ENABLE_KOKKOS
 
-  ifneq ($(USE_NETCDF), TRUE)
-    $(error USE_NETCDF must be true for using RRTMGP interface)
+  RRTMGP_HOME       ?= $(ERF_HOME)/Submodules/RRTMGP
+
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rrtmgp
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rrtmgp/kernels
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rte
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rte/kernels
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/examples
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/examples/all-sky
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/extensions/fluxes_byband
+  VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/extensions/cloud_optics
+
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rrtmgp
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rrtmgp/kernels
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rte
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rte/kernels
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/examples
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/examples/all-sky
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/extensions/fluxes_byband
+  INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/extensions/cloud_optics
+endif
+
+DEFINES += -DERF_HAS_SHOC_FAMILY
+
+# ---- LAPACK support ----
+USE_LAPACK ?= FALSE
+
+ifeq ($(USE_LAPACK), TRUE)
+  DEFINES += -DUSE_LAPACK
+  # Try pkg-config first (works on many systems)
+  has_lapack := $(shell pkg-config --exists lapack 2>/dev/null; echo $$?)
+  ifeq ($(has_lapack),0)
+    includes  += $(shell pkg-config --cflags lapack)
+    LIBRARIES += $(shell pkg-config --libs lapack)
   else
-    DEFINES += -DERF_USE_RRTMGP
-    DEFINES += -DRRTMGP_ENABLE_KOKKOS
-
-    RRTMGP_HOME       ?= $(ERF_HOME)/Submodules/RRTMGP
-
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rrtmgp
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rrtmgp/kernels
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rte
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/rte/kernels
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/examples
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/examples/all-sky
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/extensions/fluxes_byband
-    VPATH_LOCATIONS   += $(RRTMGP_HOME)/cpp/extensions/cloud_optics
-
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rrtmgp
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rrtmgp/kernels
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rte
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/rte/kernels
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/examples
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/examples/all-sky
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/extensions/fluxes_byband
-    INCLUDE_LOCATIONS += $(RRTMGP_HOME)/cpp/extensions/cloud_optics
+    # Fallback guesses
+    # Linux (generic)
+    LIBRARIES += -llapack -lblas
   endif
+
 endif
-
-# If using SHOC, compile relevant source and headers
-ifeq ($(USE_SHOC), TRUE)
-
-    USE_KOKKOS = TRUE
-
-    DEFINES += -DERF_USE_KOKKOS
-    DEFINES += -DERF_USE_SHOC
-    DEFINES += -DSHOC_ENABLE_KOKKOS
-    DEFINES += -DEKAT_ENABLE_MPI
-    DEFINES += -DSCREAM_SHOC_SMALL_KERNELS
-
-    # Location of EKAT include and library
-    INCLUDE_LOCATIONS += $(EKAT_HOME)/include
-    INCLUDE_LOCATIONS += $(EKAT_HOME)/include/ekat
-    INCLUDE_LOCATIONS += $(ERF_HOME)/Submodules/ekat/src/kokkos
-    INCLUDE_LOCATIONS += $(ERF_HOME)/Submodules/ekat/src/pack
-    INCLUDE_LOCATIONS += $(ERF_HOME)/Submodules/ekat/src/algorithm
-    LIBRARY_LOCATIONS += $(EKAT_HOME)/lib
-    LIBRARIES += -lekat_core -lspdlog
-
-    # This directory holds the ERF-SHOC interface routines
-    ERF_SHOC_DIR = $(ERF_SOURCE_DIR)/PhysicsInterfaces/Shoc
-    include $(ERF_SHOC_DIR)/Make.package
-    VPATH_LOCATIONS   += $(ERF_SHOC_DIR)
-    INCLUDE_LOCATIONS += $(ERF_SHOC_DIR)
-
-    # This directory holds the SHOC source itself
-    SHOC_HOME = $(EAMXX_HOME)/physics/shoc
-    VPATH_LOCATIONS   += $(SHOC_HOME)/disp
-    VPATH_LOCATIONS   += $(SHOC_HOME)/eti
-    INCLUDE_LOCATIONS += $(SHOC_HOME)
-    INCLUDE_LOCATIONS += $(SHOC_HOME)/impl
-
-    # Other things we get from eamxx
-    VPATH_LOCATIONS   += $(EAMXX_HOME)/physics/share
-    INCLUDE_LOCATIONS += $(EAMXX_HOME)
-    INCLUDE_LOCATIONS += $(EAMXX_HOME)/physics
-    INCLUDE_LOCATIONS += $(EAMXX_HOME)/physics/share
-endif
-
-# If using P3, compile relevant source and headers
-ifeq ($(USE_P3), TRUE)
-
-    USE_KOKKOS = TRUE
-
-    DEFINES += -DERF_USE_P3
-    DEFINES += -DP3_ENABLE_KOKKOS
-    DEFINES += -DEKAT_ENABLE_MPI
-
-    # Location of EKAT include and library
-    DEFINES   += -DERF_USE_KOKKOS
-    INCLUDE_LOCATIONS += $(EKAT_HOME)/include
-    INCLUDE_LOCATIONS += $(EKAT_HOME)/include/ekat
-    INCLUDE_LOCATIONS += $(ERF_HOME)/Submodules/ekat/src/kokkos
-    INCLUDE_LOCATIONS += $(ERF_HOME)/Submodules/ekat/src/pack
-    INCLUDE_LOCATIONS += $(ERF_HOME)/Submodules/ekat/src/algorithm
-    LIBRARY_LOCATIONS += $(EKAT_HOME)/lib
-    LIBRARIES += -lekat_core -lspdlog
-
-    # This directory holds the ERF-P3 interface routines
-    ERF_P3_DIR = $(ERF_SOURCE_DIR)/PhysicsInterfaces/P3
-    include $(ERF_P3_DIR)/Make.package
-    VPATH_LOCATIONS   += $(ERF_P3_DIR)
-    INCLUDE_LOCATIONS += $(ERF_P3_DIR)
-
-    # This directory holds the P3 source itself
-    P3_HOME = $(EAMXX_HOME)/physics/p3
-    VPATH_LOCATIONS   += $(P3_HOME)/disp
-    VPATH_LOCATIONS   += $(P3_HOME)/eti
-    VPATH_LOCATIONS   += $(P3_HOME)/impl
-    INCLUDE_LOCATIONS += $(P3_HOME)/disp
-    INCLUDE_LOCATIONS += $(P3_HOME)/eti
-    INCLUDE_LOCATIONS += $(P3_HOME)/impl
-
-    # Other things we get from eamxx
-    INCLUDE_LOCATIONS += $(EAMXX_HOME)
-    INCLUDE_LOCATIONS += $(EAMXX_HOME)/physics
-    INCLUDE_LOCATIONS += $(EAMXX_HOME)/physics/share
-endif
+# ------------------------
 
 
 include $(AMREX_HOME)/Src/Base/Make.package
@@ -417,10 +702,6 @@ AMReXpack             += $(foreach dir, $(AMReXdirs), $(AMREX_HOME)/Src/$(dir)/M
 
 include $(AMReXpack)
 
-ifeq ($(COMPUTE_ERROR), TRUE)
-  DEFINES += -DERF_COMPUTE_ERROR
-endif
-
 ifeq ($(USE_PARTICLES), TRUE)
   DEFINES += -DERF_USE_PARTICLES
 endif
@@ -429,29 +710,111 @@ ifeq ($(USE_MULTIBLOCK), TRUE)
   DEFINES += -DERF_USE_MULTIBLOCK
 endif
 
-# NOTE: EKAT provides KOKKOS
 ifeq ($(USE_KOKKOS), TRUE)
+  # Assumes Kokkos comes from the install selected above. Some platforms
+  # do not need or provide libdl; set KOKKOS_EXTRA_LIBS= in that case.
+  KOKKOS_EXTRA_LIBS ?= -ldl
   DEFINES   += -DERF_USE_KOKKOS
-  INCLUDE_LOCATIONS += $(EKAT_HOME)/include/kokkos
-  LIBRARY_LOCATIONS += $(EKAT_HOME)/lib
-  LIBRARIES += -lkokkoscore -ldl
+  INCLUDE_LOCATIONS += $(ERF_KOKKOS_HOME)/include
+  LIBRARY_LOCATIONS += $(ERF_KOKKOS_LIB_DIR)
+  LIBRARIES += -lkokkoscore $(KOKKOS_EXTRA_LIBS)
+endif
+
+ifeq ($(USE_KOKKOS), TRUE)
+# When using CUDA, employ the KOKKOS nvcc wrapper (nvcc isn't GCC-compatible)
+ERF_KOKKOS_CXX := $(CXX)
+ifeq ($(USE_CUDA), TRUE)
+    ERF_KOKKOS_CXX := $(ERF_KOKKOS_SOURCE_DIR)/bin/nvcc_wrapper
+    # nvcc_wrapper's host compiler is the MPI C++ wrapper, the same host compiler AMReX
+    # uses for ERF.  It cannot be $(CXX): in a CUDA build that is nvcc itself on
+    # some sites (Perlmutter), and on others the MPI wrapper with OMPI_CXX/MPICH_CXX/
+    # MPICXX_CXX=nvcc exported by Make.defs, so that nvcc and the wrapper call each other
+    # in a loop.  So take the MPI wrapper by name (Cray's CC under the Cray PE) ...
+    ifdef CRAYPE_VERSION
+        NVCC_WRAPPER_DEFAULT_COMPILER ?= $(shell command -v CC 2>/dev/null)
+    else
+        NVCC_WRAPPER_DEFAULT_COMPILER ?= $(shell command -v mpicxx 2>/dev/null)
+    endif
+    export NVCC_WRAPPER_DEFAULT_COMPILER
+    # ... and configure and build Kokkos without the variables Make.defs exports to point the
+    # MPI wrappers at nvcc (and the OMPI flags with nvcc's -Xcompiler), and without CC/CXX
+    ERF_KOKKOS_ENV := env -u CC -u CXX \
+      -u OMPI_CC -u OMPI_CXX -u OMPI_CFLAGS -u OMPI_CXXFLAGS \
+      -u MPICH_CC -u MPICH_CXX -u MPICXX_CXX -u MPICC_CC
+endif
+ERF_KOKKOS_BUILD_JOBS ?= 4
+
+# These defaults build the Kokkos needed by ERF. Backend choices
+# mirror the AMReX-style USE_OMP/USE_CUDA/USE_HIP/USE_SYCL switches from the
+# including GNUmakefile. Use ERF_KOKKOS_EXTRA_CMAKE_FLAGS for compiler, architecture,
+# or site-specific CMake options that are not represented here.
+ERF_KOKKOS_CMAKE_FLAGS := \
+  -D CMAKE_BUILD_TYPE:STRING=Release \
+  -D CMAKE_CXX_COMPILER:STRING="$(ERF_KOKKOS_CXX)" \
+  -D CMAKE_CXX_STANDARD:STRING=20 \
+  -D CMAKE_INSTALL_PREFIX:PATH="$(ERF_KOKKOS_INSTALL_PREFIX)" \
+  -D CMAKE_INSTALL_LIBDIR:PATH="$(ERF_KOKKOS_INSTALL_LIBDIR)" \
+  -D Kokkos_ENABLE_DEPRECATED_CODE:BOOL=OFF \
+  -D Kokkos_ENABLE_EXPLICIT_INSTANTIATION:BOOL=OFF \
+  -D Kokkos_ENABLE_SERIAL:BOOL=ON \
+  -D Kokkos_ENABLE_IMPL_VIEW_LEGACY:BOOL=ON
+
+# Every backend is passed explicitly, including the OFF cases. CMake cache
+# variables persist across configures, so a backend that is only ever passed as
+# ON can never be turned back off by reconfiguring an existing build directory.
+ERF_KOKKOS_CMAKE_FLAGS += \
+  -D Kokkos_ENABLE_OPENMP:BOOL=$(call erf_bool_onoff,$(USE_OMP)) \
+  -D Kokkos_ENABLE_CUDA:BOOL=$(call erf_bool_onoff,$(USE_CUDA)) \
+  -D Kokkos_ENABLE_HIP:BOOL=$(call erf_bool_onoff,$(USE_HIP)) \
+  -D Kokkos_ENABLE_SYCL:BOOL=$(call erf_bool_onoff,$(USE_SYCL))
+
+# Backend sub-options are only meaningful when their backend is on, and some
+# Kokkos versions reject or deprecate them otherwise, so these stay gated.
+ifeq ($(USE_CUDA), TRUE)
+  ERF_KOKKOS_CMAKE_FLAGS += \
+    -D Kokkos_ENABLE_CUDA_LAMBDA:BOOL=ON \
+    -D Kokkos_ENABLE_CUDA_RELOCATABLE_DEVICE_CODE:BOOL=ON
+endif
+ifeq ($(USE_HIP), TRUE)
+  ERF_KOKKOS_CMAKE_FLAGS += \
+    -D Kokkos_ENABLE_HIP_LAMBDA:BOOL=ON \
+    -D Kokkos_ENABLE_HIP_RELOCATABLE_DEVICE_CODE:BOOL=ON
+endif
+ifeq ($(USE_SYCL), TRUE)
+  ERF_KOKKOS_CMAKE_FLAGS += \
+    -D Kokkos_ENABLE_SYCL_LAMBDA:BOOL=ON
+endif
+ERF_KOKKOS_CMAKE_FLAGS += $(ERF_KOKKOS_EXTRA_CMAKE_FLAGS)
+
+# The backend state build_kokkos expects to find recorded in the installed
+# KokkosCore_config.h. Keying the paths by configuration keeps configurations
+# apart, but it cannot detect an install that was built by other means, hand
+# modified, or left behind by an older layout, so the install is verified
+# against this list rather than merely tested for existence.
+ERF_KOKKOS_EXPECTED_CONFIG := \
+  KOKKOS_ENABLE_SERIAL=ON \
+  KOKKOS_ENABLE_OPENMP=$(call erf_bool_onoff,$(USE_OMP)) \
+  KOKKOS_ENABLE_CUDA=$(call erf_bool_onoff,$(USE_CUDA)) \
+  KOKKOS_ENABLE_HIP=$(call erf_bool_onoff,$(USE_HIP)) \
+  KOKKOS_ENABLE_SYCL=$(call erf_bool_onoff,$(USE_SYCL))
 endif
 
 # Turn on NetCDF macro define
 ifeq ($(USE_NETCDF), TRUE)
   DEFINES += -DERF_USE_NETCDF
 
-  # Try netcdf => netcdf-cxx4_parallel => netcdf_parallel
-  has_netcdf := $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --exists netcdf 2>/dev/null; echo $$?)
-  ifeq ($(has_netcdf),0)
-    includes  += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --cflags netcdf)
-    LIBRARIES += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --libs netcdf)
-
-  else
-    has_netcdf_mpi := $(shell pkg-config --cflags netcdf-mpi > /dev/null 2>&1; echo $$?)
-    ifeq ($(has_netcdf_mpi),0)
+  # Try netcdf-mpi => netcdf => netcdf-cxx4_parallel => netcdf_parallel
+  # We need to add MPICH_DIR to pkg's config path because of a Cray bug.
+  has_netcdf_mpi := $(shell pkg-config --cflags netcdf-mpi > /dev/null 2>&1; echo $$?)
+  ifeq ($(has_netcdf_mpi),0)
       includes  += $(shell pkg-config --cflags netcdf-mpi)
       LIBRARIES += $(shell pkg-config --libs netcdf-mpi)
+
+  else
+    has_netcdf := $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --exists netcdf 2>/dev/null; echo $$?)
+    ifeq ($(has_netcdf),0)
+      includes  += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --cflags netcdf)
+      LIBRARIES += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --libs netcdf)
     else
       has_netcdf_cxx4_parallel := $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --exists netcdf-cxx4_parallel 2>/dev/null; echo $$?)
       ifeq ($(has_netcdf_cxx4_parallel),0)
@@ -463,7 +826,7 @@ ifeq ($(USE_NETCDF), TRUE)
           includes  += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --cflags netcdf_parallel)
           LIBRARIES += $(shell if [ -n "$$MPICH_DIR" ]; then export PKG_CONFIG_PATH="$$MPICH_DIR/lib/pkgconfig:$$PKG_CONFIG_PATH"; fi; pkg-config --libs netcdf_parallel)
         else
-          $(error NetCDF not found. Tried netcdf, netcdf-mpi, netcdf-cxx4_parallel, and netcdf_parallel)
+          $(warning NetCDF not found. Tried netcdf-mpi, netcdf, netcdf-cxx4_parallel, and netcdf_parallel)
         endif
       endif
     endif
@@ -478,23 +841,150 @@ ifeq ($(USE_ML_UPHYS_DIAGNOSTICS), TRUE)
   DEFINES += -DERF_USE_ML_UPHYS_DIAGNOSTICS
 endif
 
-CEXE_sources += AMReX_buildInfo.cpp
+# The generated build info is per configuration, not per source tree: the
+# recorded compiler and link flags differ between configurations, and object
+# trees are already keyed by optionsSuffix. A single shared AMReX_buildInfo.cpp
+# would therefore stamp whichever configuration regenerated it last onto every
+# other configuration's executable. The name has to stay a bare filename in this
+# directory so that the pattern rule in Make.rules can resolve it: make searches
+# VPATH for the plain name, and when the file does not exist yet it falls back to
+# looking for an explicit rule with exactly that target.
+ERF_BUILDINFO_SRC := AMReX_buildInfo.$(optionsSuffix).cpp
+ERF_BUILDINFO_OBJ := $(objEXETempDir)/$(ERF_BUILDINFO_SRC:%.cpp=%.o)
+
+CEXE_sources += $(ERF_BUILDINFO_SRC)
 CEXE_headers += $(AMREX_HOME)/Tools/C_scripts/AMReX_buildInfo.H
 INCLUDE_LOCATIONS += $(AMREX_HOME)/Tools/C_scripts
 
 include $(AMREX_HOME)/Tools/GNUMake/Make.rules
 
-build_noahmp:
-ifeq ($(USE_NOAHMP), TRUE)
-	$(MAKE) -C $(NOAHMP_HOME)/drivers/erf -f Makefile all_noahmp
+# Prebuild targets are feature-gated. In particular, all should not build Kokkos
+# unless GNUmakefile selected a Kokkos-using feature, directly or indirectly.
+ERF_PREBUILD_TARGETS :=
+
+.PHONY: build_kokkos build_noahmp
+
+ifeq ($(USE_KOKKOS), TRUE)
+ERF_PREBUILD_TARGETS += build_kokkos
+
+build_kokkos:
+ifeq ($(ERF_BUILD_KOKKOS), TRUE)
+	@# An install is reused only when it exists and its recorded Kokkos backends
+	@# match this configuration. The existence check accepts static or shared
+	@# Kokkos libraries.
+	@set -e; \
+	kokkos_cfg="$(ERF_KOKKOS_INSTALL_PREFIX)/include/KokkosCore_config.h"; \
+	if [ -f "$(ERF_KOKKOS_INSTALL_PREFIX)/include/Kokkos_Core.hpp" ] && ls "$(ERF_KOKKOS_LIB_DIR)"/libkokkoscore.* >/dev/null 2>&1; then \
+	  mismatch=''; \
+	  for spec in $(ERF_KOKKOS_EXPECTED_CONFIG); do \
+	    macro=$${spec%%=*}; want=$${spec##*=}; \
+	    if grep -qx "#define $$macro" "$$kokkos_cfg" 2>/dev/null; then have=ON; else have=OFF; fi; \
+	    if [ "$$want" != "$$have" ]; then mismatch="$$mismatch $$macro(want=$$want,found=$$have)"; fi; \
+	  done; \
+	  if [ -z "$$mismatch" ]; then exit 0; fi; \
+	  echo "Kokkos install in $(ERF_KOKKOS_INSTALL_PREFIX) does not match this configuration:$$mismatch"; \
+	  if [ "$(ERF_KOKKOS_HOME_IS_DEFAULT)" != "TRUE" ]; then \
+	    echo "ERF_KOKKOS_HOME was supplied externally, so it will not be removed."; \
+	    echo "Point ERF_KOKKOS_HOME at a matching install, or unset it to build the bundled Kokkos."; \
+	    exit 1; \
+	  fi; \
+	  echo "Removing the stale bundled build and reconfiguring from scratch."; \
+	  rm -rf "$(ERF_KOKKOS_BUILD_DIR)" "$(ERF_KOKKOS_INSTALL_PREFIX)"; \
+	fi; \
+	if [ "$(USE_CUDA)" = "TRUE" ]; then \
+	  host_cxx="$(NVCC_WRAPPER_DEFAULT_COMPILER)"; \
+	  host_out=''; host_rc=1; \
+	  if [ -n "$$host_cxx" ]; then \
+	    host_rc=0; host_out=$$($(ERF_KOKKOS_ENV) timeout 30 "$$host_cxx" --version 2>&1) || host_rc=$$?; \
+	  fi; \
+	  if [ $$host_rc -ne 0 ] || printf '%s\n' "$$host_out" | grep -qi -e nvcc -e 'cuda compiler'; then \
+	    echo "nvcc_wrapper's host compiler NVCC_WRAPPER_DEFAULT_COMPILER='$$host_cxx' is missing,"; \
+	    echo "failed (status $$host_rc), or runs nvcc, which would make nvcc call itself:"; \
+	    printf '%s\n' "$$host_out" | head -n 5; \
+	    echo "Set NVCC_WRAPPER_DEFAULT_COMPILER to the MPI C++ wrapper (mpicxx, or CC on Cray)."; \
+	    exit 1; \
+	  fi; \
+	  echo "nvcc_wrapper host compiler: $$host_cxx ($$(printf '%s\n' "$$host_out" | head -n 1))"; \
+	fi; \
+	echo "Building Kokkos in $(ERF_KOKKOS_BUILD_DIR)"; \
+	$(ERF_KOKKOS_ENV) cmake -S "$(ERF_KOKKOS_SOURCE_DIR)" -B "$(ERF_KOKKOS_BUILD_DIR)" $(ERF_KOKKOS_CMAKE_FLAGS); \
+	$(ERF_KOKKOS_ENV) cmake --build "$(ERF_KOKKOS_BUILD_DIR)" --target install --parallel $(ERF_KOKKOS_BUILD_JOBS)
+else
+	@# ERF_KOKKOS_HOME was supplied externally unless ERF_BUILD_KOKKOS=TRUE was requested.
+	@# Nothing here may rebuild or delete it, so a backend disagreement is a
+	@# hard error rather than a reconfigure.
+	@set -e; \
+	kokkos_cfg="$(ERF_KOKKOS_INSTALL_PREFIX)/include/KokkosCore_config.h"; \
+	if [ ! -f "$(ERF_KOKKOS_INSTALL_PREFIX)/include/Kokkos_Core.hpp" ] || ! ls "$(ERF_KOKKOS_LIB_DIR)"/libkokkoscore.* >/dev/null 2>&1; then \
+	  echo "Kokkos install not found under ERF_KOKKOS_HOME=$(ERF_KOKKOS_HOME)"; \
+	  echo "Set ERF_BUILD_KOKKOS=TRUE to build the bundled Kokkos install, or set ERF_KOKKOS_HOME to a valid install."; \
+	  exit 1; \
+	fi; \
+	mismatch=''; \
+	for spec in $(ERF_KOKKOS_EXPECTED_CONFIG); do \
+	  macro=$${spec%%=*}; want=$${spec##*=}; \
+	  if grep -qx "#define $$macro" "$$kokkos_cfg" 2>/dev/null; then have=ON; else have=OFF; fi; \
+	  if [ "$$want" != "$$have" ]; then mismatch="$$mismatch $$macro(want=$$want,found=$$have)"; fi; \
+	done; \
+	if [ -n "$$mismatch" ]; then \
+	  echo "Kokkos install under ERF_KOKKOS_HOME=$(ERF_KOKKOS_HOME) does not match this configuration:$$mismatch"; \
+	  echo "Building against it would compile ERF and the installed Kokkos headers for different backends."; \
+	  echo "Set ERF_BUILD_KOKKOS=TRUE to build a matching bundled install, or point ERF_KOKKOS_HOME at one."; \
+	  exit 1; \
+	fi
+endif
+else
+build_kokkos:
 endif
 
-all: build_noahmp $(executable)
-	(SILENT) $(RM) AMReX_buildInfo.cpp
+ifeq ($(USE_NOAHMP), TRUE)
+ERF_PREBUILD_TARGETS += build_noahmp
+
+# NOTE: the Noah-MP object rules depend only on their sources and .d files, not on
+# these flags, so changing NETCDF_INCFLAGS (e.g. by pointing PKG_CONFIG_PATH at a
+# different netCDF-Fortran) does not by itself trigger a recompile. Run
+# `make realclean`, or clean $(NOAHMP_HOME)/drivers/erf, when switching installs.
+build_noahmp:
+	$(MAKE) -C $(NOAHMP_HOME)/drivers/erf -f Makefile all_noahmp NOAHMP_PRECISION_FLAG="$(NOAHMP_PRECISION_FLAG)" $(NOAHMP_SUBMAKE_NETCDF)
+
+# Build Noah-MP (codegen + libnoahmp.a) before any ERF object; -j ignores the
+# all prereq order, so an order-only dependency is needed to enforce it.
+
+$(objForExecs): | build_noahmp
+else
+build_noahmp:
+endif
+
+ifeq ($(USE_KOKKOS), TRUE)
+$(objForExecs): | build_kokkos
+endif
+
+all: $(ERF_PREBUILD_TARGETS) $(executable)
 	@echo SUCCESS
 
-AMReX_buildInfo.cpp:
+# The build info compiled into the executable (git hashes, build date, compiler
+# flags) is reported at startup and recorded in plotfile/checkpoint job_info, so
+# it has to describe the binary that is actually being linked. Depending on every
+# other object regenerates it exactly when the binary changes: a no-op build
+# leaves it alone, and any recompile refreshes it before the link. Do not rely on
+# deleting the file from a build target instead -- a bare `make` builds
+# $(executable), not `all`, because Make.rules is included above and defines the
+# default goal, so that cleanup would never run.
+#
+# The --GIT order below fixes the buildInfoGetGitHash() indices: 1 = ERF,
+# 2 = AMReX, 3 = Noah-MP. Noah-MP is appended only when it is in the build, so
+# index 3 returns "" otherwise and every print site's strlen guard skips it.
+# NOAHMP_HOME is the submodule root (set above, inside the USE_NOAHMP block),
+# which is what git describe needs.
+ERF_GIT_DIRS := $(ERF_HOME) $(AMREX_HOME)
+ifeq ($(USE_NOAHMP), TRUE)
+  ERF_GIT_DIRS += $(NOAHMP_HOME)
+endif
+
+# Same describe style as AMReX's CMake build info; ERF's tags are lightweight, so --tags is needed.
+$(ERF_BUILDINFO_SRC): $(filter-out $(ERF_BUILDINFO_OBJ),$(objForExecs))
 	$(AMREX_HOME)/Tools/C_scripts/makebuildinfo_C.py \
+          --output_dir $(objEXETempDir) \
           --amrex_home "$(AMREX_HOME)" \
           --COMP "$(COMP)" --COMP_VERSION "$(COMP_VERSION)" \
           --CXX_comp_name "$(CXX)" \
@@ -502,11 +992,15 @@ AMReX_buildInfo.cpp:
           --link_flags "$(LINKFLAGS) $(CPPFLAGS) $(includes) $(LDFLAGS)" \
           --libraries "$(FINAL_LIBS)" \
           --MODULES "$(MNAMES)" \
-          --GIT "$(ERF_HOME) $(AMREX_HOME)" \
-          --GIT_STYLE "--always --dirty"
+          --GIT "$(ERF_GIT_DIRS)" \
+          --GIT_STYLE "--abbrev=12 --dirty --always --tags"
+	$(SILENT) mv $(objEXETempDir)/AMReX_buildInfo.cpp $@
 
 clean::
-	$(SILENT) $(RM) AMReX_buildInfo.cpp
+	$(SILENT) $(RM) $(ERF_BUILDINFO_SRC)
 ifeq ($(USE_NOAHMP), TRUE)
 	$(MAKE) -C $(NOAHMP_HOME)/drivers/erf -f Makefile clean_noahmp
+endif
+ifeq ($(USE_KOKKOS), TRUE)
+	rm -rf $(ERF_KOKKOS_SOURCE_DIR)/build/*
 endif

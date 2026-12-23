@@ -23,8 +23,8 @@ plt*
 chk*
 tmp_build_dir
 .ccls-cache
-ERF*.ex
-AMReX_buildInfo.cpp
+*.ex
+AMReX_buildInfo*.cpp
 cmake-build*
 cmake_build*
 cmake*ser*
@@ -70,3 +70,29 @@ build_*.log
 *~
 \#*\#
 .#*
+
+# Python cache
+__pycache__
+
+# Development scratch and run artifacts
+Source/ImmersedBoundarySEB/IBSEB_DEVELOPMENT.md
+Exec/.DevTests/
+Exec/CanonicalTests/Radiation/RAD_DEVELOPMENT.md
+Exec/CanonicalTests/Radiation/RAD_MPI_SKILLS.md
+Exec/CanonicalTests/Radiation/**/radiation_*.dat
+Exec/CanonicalTests/Radiation/TwoStream_vs_RRTMGP_Timing/radiation_timing_comparison.png
+Exec/CanonicalTests/Radiation/TwoStream_Benchmark_Suite/_runs/
+Exec/CanonicalTests/Radiation/**/*_hist.dat
+Exec/CanonicalTests/Radiation/**/*_profiles.dat
+Exec/CanonicalTests/Radiation/TwoStream_Benchmark_Suite/benchmark_summary.json
+Exec/CanonicalTests/Radiation/TwoStream_Benchmark_Suite/benchmark_summary.md
+*.log
+diffs_*/
+Backtrace.*
+
+# Build trees next to the source (build/, build-cuda/, ...), at any depth
+build/
+build-*/
+
+# build_erf_container.sh's default build context (dependency and ERF source tarballs), made in the current directory
+erf-container-context/

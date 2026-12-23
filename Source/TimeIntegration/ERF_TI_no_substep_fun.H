@@ -1,15 +1,16 @@
 /**
  *  Wrapper for advancing the solution with the slow RHS in the absence of acoustic substepping
  */
-    auto no_substep_fun = [&](Vector<MultiFab>& S_sum,
+    auto no_substep_fun = [&,bogus_large_value_d=bogus_large_value](Vector<MultiFab>& S_sum,
                               Vector<MultiFab>& S_old,
                               Vector<MultiFab>& F_slow,
-                              const Real time_for_fp, const Real slow_dt,
+                              const double time_for_fp, const double slow_dt_d,
                               const int nrk)
     {
         BL_PROFILE("no_substep_fun");
-        amrex::ignore_unused(nrk);
         int n_data = IntVars::NumTypes;
+
+        amrex::Real slow_dt = static_cast<Real>(slow_dt_d);
 
         const auto& dxInv = fine_geom.InvCellSizeArray();
 
@@ -26,7 +27,20 @@
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
         {
-            for ( MFIter mfi(S_sum[IntVars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            //
+            // NOTE: we must not tile if the terrain is moving because the update of zmom at
+            //       k = 0 below calls WFromOmega, which reads the x- and y-momenta at
+            //       (i+1,j) and (i,j+1).  Those faces are written on nodaltilebox(0) and
+            //       nodaltilebox(1), which exclude a tile's upper faces, so with tiling
+            //       they would still hold the values from the previous stage -- and, under
+            //       OpenMP, would be written by another thread at the same time.
+            //       (The substepping version in ERF_Substep_MT.cpp leaves tiling off for
+            //        this same reason.)
+            //
+            const bool do_tiling = (solverChoice.terrain_type == TerrainType::MovingFittedMesh)
+                                 ? false : TilingIfNotGPU();
+
+            for ( MFIter mfi(S_sum[IntVars::cons],do_tiling); mfi.isValid(); ++mfi)
             {
                 const Box bx = mfi.tilebox();
                 Box tbx = mfi.nodaltilebox(0);
@@ -110,7 +124,7 @@
                         }
                     });
 
-                } else { // Fixed or no terrain
+                } else if (solverChoice.terrain_type != TerrainType::EB) { // Fixed or no terrain
                     const Array4<const Real>& dJ_old = detJ_cc[level]->const_array(mfi);
                     ParallelFor(bx, ncomp_fast[IntVars::cons],
                     [=] AMREX_GPU_DEVICE (int i, int j, int k, int nn) {
@@ -123,189 +137,178 @@
                         }
                     });
 
-                    // Commenting out the update is a HACK while developing the EB capability
-                    if (solverChoice.terrain_type == TerrainType::EB)
-                    {
-                        const Array4<const Real>& vfrac_u = (get_eb(level).get_u_const_factory())->getVolFrac().const_array(mfi);
-                        const Array4<const Real>& vfrac_v = (get_eb(level).get_v_const_factory())->getVolFrac().const_array(mfi);
-                        const Array4<const Real>& vfrac_w = (get_eb(level).get_w_const_factory())->getVolFrac().const_array(mfi);
-
-                        ParallelFor(tbx, tby, tbz,
-                        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            if (vfrac_u(i,j,k) > zero) {
-                                // ssum[IntVars::xmom](i,j,k) = sold[IntVars::xmom](i,j,k);
-                                ssum[IntVars::xmom](i,j,k) = sold[IntVars::xmom](i,j,k)
-                                                           + slow_dt * fslow[IntVars::xmom](i,j,k);
-                            } else {
-                                ssum[IntVars::xmom](i,j,k) = sold[IntVars::xmom](i,j,k);
-                            }
-                        },
-                        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            if (vfrac_v(i,j,k) > zero) {
-                                // ssum[IntVars::ymom](i,j,k) = sold[IntVars::ymom](i,j,k);
-                                ssum[IntVars::ymom](i,j,k) = sold[IntVars::ymom](i,j,k)
-                                                           + slow_dt * fslow[IntVars::ymom](i,j,k);
-                            } else {
-                                ssum[IntVars::ymom](i,j,k) = sold[IntVars::ymom](i,j,k);
-                            }
-                        },
-                        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            if (vfrac_w(i,j,k) > zero) {
-                                // ssum[IntVars::zmom](i,j,k) = sold[IntVars::zmom](i,j,k);
-                                ssum[IntVars::zmom](i,j,k) = sold[IntVars::zmom](i,j,k)
-                                                           + slow_dt * fslow[IntVars::zmom](i,j,k);
-                            } else {
-                                ssum[IntVars::zmom](i,j,k) = sold[IntVars::zmom](i,j,k);
-                            }
-                        });
-
-                    } else {
-                        ParallelFor(tbx, tby, tbz,
-                        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            ssum[IntVars::xmom](i,j,k) = sold[IntVars::xmom](i,j,k)
-                                                       + slow_dt * fslow[IntVars::xmom](i,j,k);
-                        },
-                        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            ssum[IntVars::ymom](i,j,k) = sold[IntVars::ymom](i,j,k)
-                                                       + slow_dt * fslow[IntVars::ymom](i,j,k);
-                        },
-                        [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            ssum[IntVars::zmom](i,j,k) = sold[IntVars::zmom](i,j,k)
-                                                       + slow_dt * fslow[IntVars::zmom](i,j,k);
-                        });
-                    } // no EB
-                } // not moving terrain
-            } // mfi
-
-            if (solverChoice.terrain_type == TerrainType::EB)
-            {
-                BL_PROFILE("no_substep_fun_redistribute");
-                // Redistribute cons states (cell-centered)
-
-                Vector<MultiFab> dUdt(IntVars::NumTypes);
-                dUdt[IntVars::cons].define(ba, dm, F_slow[IntVars::cons].nComp(), F_slow[IntVars::cons].nGrow(), MFInfo(), EBFactory(level));
-                for (int i = 1; i <= AMREX_SPACEDIM; ++i) {
-                    dUdt[i].define(F_slow[i].boxArray(), F_slow[i].DistributionMap(), F_slow[i].nComp(), F_slow[i].nGrow(), MFInfo());
-                }
-                for (int i = 0; i <= AMREX_SPACEDIM; ++i) {
-                    dUdt[i].setVal(0, 0, ncomp_fast[i], dUdt[i].nGrow());
-                    MultiFab::Copy(dUdt[i], F_slow[i], 0, 0, F_slow[i].nComp(), 0);
-                    dUdt[i].setDomainBndry(amrex::Real(1.234e10), 0, ncomp_fast[i], fine_geom);
-                    dUdt[i].FillBoundary(fine_geom.periodicity());
-                }
-
-                BCRec const* bc_ptr_d = domain_bcs_type_d.data();
-                IntVect ngv_pert = S_old[IntVars::cons].nGrowVect();
-
-                MultiFab S_pert_cons(ba, dm, S_old[IntVars::cons].nComp(), ngv_pert, MFInfo(), EBFactory(level));
-                MultiFab rt0(ba, dm, 1, ngv_pert, MFInfo(), EBFactory(level));
-
-                // Copy S_old into S_pert
-                MultiFab::Copy(S_pert_cons, S_old[IntVars::cons],0,0,S_pert_cons.nComp(), ngv_pert);
-
-                // Copy theta0 into rt0
-                MultiFab::Copy(rt0,base_state[level],BaseState::th0_comp,0,1,ngv_pert);
-
-                // Multiply theta0 by rho0 in rt0
-                MultiFab::Multiply(rt0,base_state[level],BaseState::r0_comp,0,1,ngv_pert);
-
-                MultiFab::Subtract(S_pert_cons, base_state[level], BaseState::r0_comp,0,1,ngv_pert);
-                MultiFab::Subtract(S_pert_cons, rt0              ,                  0,1,1,ngv_pert);
-
-                // Update F_slow for perturbational fast quantities (rho - rho0) and (rho_theta - rho_theta_0)
-                redistribute_term(ncomp_fast[IntVars::cons], fine_geom, F_slow[IntVars::cons], dUdt[IntVars::cons],
-                                  S_pert_cons, EBFactory(level), bc_ptr_d, slow_dt);
-
-                // Update F_slow for momenta
-                redistribute_term(ncomp_fast[IntVars::xmom], fine_geom, F_slow[IntVars::xmom], dUdt[IntVars::xmom],
-                                  S_old[IntVars::xmom], *(get_eb(level).get_u_const_factory()), bc_ptr_d, slow_dt, IntVars::xmom);
-                redistribute_term(ncomp_fast[IntVars::ymom], fine_geom, F_slow[IntVars::ymom], dUdt[IntVars::ymom],
-                                  S_old[IntVars::ymom], *(get_eb(level).get_v_const_factory()), bc_ptr_d, slow_dt, IntVars::ymom);
-                redistribute_term(ncomp_fast[IntVars::zmom], fine_geom, F_slow[IntVars::zmom], dUdt[IntVars::zmom],
-                                  S_old[IntVars::zmom], *(get_eb(level).get_w_const_factory()), bc_ptr_d, slow_dt, IntVars::zmom);
-
-
-                // Update state using the updated F_slow.
-                for ( MFIter mfi(S_sum[IntVars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
-                {
-                    const Box bx = mfi.tilebox();
-                    Box tbx = mfi.nodaltilebox(0);
-                    Box tby = mfi.nodaltilebox(1);
-                    Box tbz = mfi.nodaltilebox(2);
-
-                    Vector<Array4<Real> >  ssum_h(n_data);
-                    Vector<Array4<Real> >  sold_h(n_data);
-                    Vector<Array4<Real> > fslow_h(n_data);
-
-                    for (int i = 0; i < n_data; ++i) {
-                         ssum_h[i] =  S_sum[i].array(mfi);
-                         sold_h[i] =  S_old[i].array(mfi);
-                        fslow_h[i] = F_slow[i].array(mfi);
-                    }
-
-                    Gpu::AsyncVector<Array4<Real> >  sold_d(n_data);
-                    Gpu::AsyncVector<Array4<Real> >  ssum_d(n_data);
-                    Gpu::AsyncVector<Array4<Real> > fslow_d(n_data);
-
-                    Gpu::copy(Gpu::hostToDevice,  sold_h.begin(),  sold_h.end(),  sold_d.begin());
-                    Gpu::copy(Gpu::hostToDevice,  ssum_h.begin(),  ssum_h.end(),  ssum_d.begin());
-                    Gpu::copy(Gpu::hostToDevice, fslow_h.begin(), fslow_h.end(), fslow_d.begin());
-
-                    Array4<Real>*  sold =  sold_d.dataPtr();
-                    Array4<Real>*  ssum =  ssum_d.dataPtr();
-                    Array4<Real>* fslow = fslow_d.dataPtr();
-
-                    // const Array4<const Real>& vfrac_c = detJ_cc[level]->const_array(mfi);
-                    const Array4<const Real>& vfrac_c = (get_eb(level).get_const_factory())->getVolFrac().const_array(mfi);
-
-                    ParallelFor(bx, ncomp_fast[IntVars::cons], [=] AMREX_GPU_DEVICE (int i, int j, int k, int nn)
-                    {
-                        const int n = scomp_fast[IntVars::cons] + nn;
-                        if (vfrac_c(i,j,k) > zero) {
-                            ssum[IntVars::cons](i,j,k,n) = sold[IntVars::cons](i,j,k,n) + slow_dt *
-                                ( fslow[IntVars::cons](i,j,k,n) );
-                        }
-                    });
-
-                    const Array4<const Real>& vfrac_u = (get_eb(level).get_u_const_factory())->getVolFrac().const_array(mfi);
-                    const Array4<const Real>& vfrac_v = (get_eb(level).get_v_const_factory())->getVolFrac().const_array(mfi);
-                    const Array4<const Real>& vfrac_w = (get_eb(level).get_w_const_factory())->getVolFrac().const_array(mfi);
-
                     ParallelFor(tbx, tby, tbz,
                     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                        if (vfrac_u(i,j,k) > zero) {
-                            ssum[IntVars::xmom](i,j,k) = sold[IntVars::xmom](i,j,k)
-                            + slow_dt * fslow[IntVars::xmom](i,j,k);
-                        }
+                        ssum[IntVars::xmom](i,j,k) = sold[IntVars::xmom](i,j,k)
+                                                   + slow_dt * fslow[IntVars::xmom](i,j,k);
                     },
                     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                        if (vfrac_v(i,j,k) > zero) {
-                            ssum[IntVars::ymom](i,j,k) = sold[IntVars::ymom](i,j,k)
-                                                    + slow_dt * fslow[IntVars::ymom](i,j,k);
-                        }
+                        ssum[IntVars::ymom](i,j,k) = sold[IntVars::ymom](i,j,k)
+                                                   + slow_dt * fslow[IntVars::ymom](i,j,k);
                     },
                     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                        if (vfrac_w(i,j,k) > zero) {
-                            ssum[IntVars::zmom](i,j,k) = sold[IntVars::zmom](i,j,k)
-                                                    + slow_dt * fslow[IntVars::zmom](i,j,k);
-
-                        }
+                        ssum[IntVars::zmom](i,j,k) = sold[IntVars::zmom](i,j,k)
+                                                   + slow_dt * fslow[IntVars::zmom](i,j,k);
                     });
-                } // MFIter
-            } // EB
+                } // not moving terrain (with EB, S_sum is set after the redistribution below)
+            } // mfi
         } // omp
+
+        // Redistribution performs MPI communication and manages its own OpenMP regions.
+        if (solverChoice.terrain_type == TerrainType::EB)
+        {
+            BL_PROFILE("no_substep_fun_redistribute");
+            // Redistribute cons states (cell-centered)
+
+            Vector<MultiFab> dUdt(IntVars::NumTypes);
+            dUdt[IntVars::cons].define(ba, dm, F_slow[IntVars::cons].nComp(), F_slow[IntVars::cons].nGrow(), MFInfo(), EBFactory(level));
+            for (int i = 1; i <= AMREX_SPACEDIM; ++i) {
+                dUdt[i].define(F_slow[i].boxArray(), F_slow[i].DistributionMap(), F_slow[i].nComp(), F_slow[i].nGrow(), MFInfo());
+            }
+            for (int i = 0; i <= AMREX_SPACEDIM; ++i) {
+                // Copy F_slow to dUdt, INCLUDING GHOST CELLS
+                // Ghost cells are required by redistribute_term which operates on grown boxes
+                MultiFab::Copy(dUdt[i], F_slow[i], 0, 0, F_slow[i].nComp(), F_slow[i].nGrow());
+                // redistribute_term fills the interior and periodic ghost cells
+                dUdt[i].setDomainBndry(bogus_large_value_d, 0, ncomp_fast[i], fine_geom);
+            }
+
+            BCRec const* bc_ptr_d = domain_bcs_type_d.data();
+            IntVect ngv_pert = S_old[IntVars::cons].nGrowVect();
+
+            MultiFab S_pert_cons(ba, dm, S_old[IntVars::cons].nComp(), ngv_pert, MFInfo(), EBFactory(level));
+            MultiFab rt0(ba, dm, 1, ngv_pert, MFInfo(), EBFactory(level));
+
+            // Copy S_old into S_pert
+            MultiFab::Copy(S_pert_cons, S_old[IntVars::cons],0,0,S_pert_cons.nComp(), ngv_pert);
+
+            // Copy theta0 into rt0
+            MultiFab::Copy(rt0,base_state[level],BaseState::th0_comp,0,1,ngv_pert);
+
+            // Multiply theta0 by rho0 in rt0
+            MultiFab::Multiply(rt0,base_state[level],BaseState::r0_comp,0,1,ngv_pert);
+
+            MultiFab::Subtract(S_pert_cons, base_state[level], BaseState::r0_comp,0,1,ngv_pert);
+            MultiFab::Subtract(S_pert_cons, rt0              ,                  0,1,1,ngv_pert);
+
+            // Update F_slow for perturbational fast quantities (rho - rho0) and (rho_theta - rho_theta_0)
+            redistribute_term(ncomp_fast[IntVars::cons], fine_geom, F_slow[IntVars::cons], dUdt[IntVars::cons],
+                              S_pert_cons, EBFactory(level), bc_ptr_d, slow_dt);
+
+            // Update F_slow for momenta
+            redistribute_term(ncomp_fast[IntVars::xmom], fine_geom, F_slow[IntVars::xmom], dUdt[IntVars::xmom],
+                              S_old[IntVars::xmom], *(get_eb(level).get_u_const_factory()), bc_ptr_d, slow_dt, IntVars::xmom);
+            redistribute_term(ncomp_fast[IntVars::ymom], fine_geom, F_slow[IntVars::ymom], dUdt[IntVars::ymom],
+                              S_old[IntVars::ymom], *(get_eb(level).get_v_const_factory()), bc_ptr_d, slow_dt, IntVars::ymom);
+            redistribute_term(ncomp_fast[IntVars::zmom], fine_geom, F_slow[IntVars::zmom], dUdt[IntVars::zmom],
+                              S_old[IntVars::zmom], *(get_eb(level).get_w_const_factory()), bc_ptr_d, slow_dt, IntVars::zmom);
+
+
+            // Update state using the updated F_slow; covered cells and faces keep S_old
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for ( MFIter mfi(S_sum[IntVars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            {
+                const Box bx = mfi.tilebox();
+                Box tbx = mfi.nodaltilebox(0);
+                Box tby = mfi.nodaltilebox(1);
+                Box tbz = mfi.nodaltilebox(2);
+
+                const Array4<Real      >& ssum_c  =  S_sum[IntVars::cons].array(mfi);
+                const Array4<Real      >& ssum_u  =  S_sum[IntVars::xmom].array(mfi);
+                const Array4<Real      >& ssum_v  =  S_sum[IntVars::ymom].array(mfi);
+                const Array4<Real      >& ssum_w  =  S_sum[IntVars::zmom].array(mfi);
+                const Array4<const Real>& sold_c  =  S_old[IntVars::cons].const_array(mfi);
+                const Array4<const Real>& sold_u  =  S_old[IntVars::xmom].const_array(mfi);
+                const Array4<const Real>& sold_v  =  S_old[IntVars::ymom].const_array(mfi);
+                const Array4<const Real>& sold_w  =  S_old[IntVars::zmom].const_array(mfi);
+                const Array4<const Real>& fslow_c = F_slow[IntVars::cons].const_array(mfi);
+                const Array4<const Real>& fslow_u = F_slow[IntVars::xmom].const_array(mfi);
+                const Array4<const Real>& fslow_v = F_slow[IntVars::ymom].const_array(mfi);
+                const Array4<const Real>& fslow_w = F_slow[IntVars::zmom].const_array(mfi);
+
+                const Array4<const Real>& vfrac_c = (get_eb(level).get_const_factory())->getVolFrac().const_array(mfi);
+                const Array4<const Real>& vfrac_u = (get_eb(level).get_u_const_factory())->getVolFrac().const_array(mfi);
+                const Array4<const Real>& vfrac_v = (get_eb(level).get_v_const_factory())->getVolFrac().const_array(mfi);
+                const Array4<const Real>& vfrac_w = (get_eb(level).get_w_const_factory())->getVolFrac().const_array(mfi);
+
+                ParallelFor(bx, ncomp_fast[IntVars::cons], [=] AMREX_GPU_DEVICE (int i, int j, int k, int nn)
+                {
+                    const int n = scomp_fast[IntVars::cons] + nn;
+                    ssum_c(i,j,k,n) = (vfrac_c(i,j,k) > zero) ? sold_c(i,j,k,n) + slow_dt * fslow_c(i,j,k,n)
+                                                              : sold_c(i,j,k,n);
+                });
+
+                ParallelFor(tbx, tby, tbz,
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                    ssum_u(i,j,k) = (vfrac_u(i,j,k) > zero) ? sold_u(i,j,k) + slow_dt * fslow_u(i,j,k)
+                                                            : sold_u(i,j,k);
+                },
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                    ssum_v(i,j,k) = (vfrac_v(i,j,k) > zero) ? sold_v(i,j,k) + slow_dt * fslow_v(i,j,k)
+                                                            : sold_v(i,j,k);
+                },
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                    ssum_w(i,j,k) = (vfrac_w(i,j,k) > zero) ? sold_w(i,j,k) + slow_dt * fslow_w(i,j,k)
+                                                            : sold_w(i,j,k);
+                });
+            } // MFIter
+        } // EB
+
+        // Implicit Rayleigh damping of w (erf.rayleigh_damping_type = SlowImplicit).  The slow
+        // source leaves it out (make_mom_sources), and with (rho w)* the update above
+        //     (rho w)^new = ( (rho w)* + dt c s^2 rho wbar ) / ( 1 + dt c s^2 ),
+        // which is stable for any dt; the explicit term is not once c s^2 dt reaches 2 (RK2).
+        // The ground and the top keep the values the boundary conditions set.
+        if (solverChoice.rayleigh_slow_implicit_w(level))
+        {
+            const Real dampcoef = solverChoice.dampingChoice.rayleigh_dampcoef;
+            const Real* sinesq_stag = d_sinesq_stag_at_lev;
+            const Real* wbar        = d_rayleigh_ptrs_at_lev[Rayleigh::wbar];
+            const int klo = fine_geom.Domain().smallEnd(2);
+            const int khi = fine_geom.Domain().bigEnd(2);
+            const bool is_eb = (solverChoice.terrain_type == TerrainType::EB);
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for (MFIter mfi(S_sum[IntVars::zmom],TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            {
+                const Box tbz = mfi.tilebox();
+                const Array4<Real      >& rho_w = S_sum[IntVars::zmom].array(mfi);
+                const Array4<const Real>& cons  = S_old[IntVars::cons].const_array(mfi);
+                const Array4<const Real>  vfrac = is_eb ?
+                    (get_eb(level).get_w_const_factory())->getVolFrac().const_array(mfi) : Array4<const Real>{};
+                ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                {
+                    if (k <= klo || k > khi) { return; }
+                    if (is_eb && vfrac(i,j,k) <= zero) { return; }
+                    const Real a = slow_dt * dampcoef * sinesq_stag[k];
+                    const Real rho_on_w_face = myhalf * (cons(i,j,k,Rho_comp) + cons(i,j,k-1,Rho_comp));
+                    rho_w(i,j,k) = (rho_w(i,j,k) + a * rho_on_w_face * wbar[k]) / (one + a);
+                });
+            }
+        }
+
+        // A coarse level records, in the stage its step ends with, the cells just outside the x-
+        // and y- coarse/fine faces of the level above at the start and the end of the step: that
+        // level advances those faces itself, with the pressure in them (ERF_CFFineMomentum.cpp)
+        if (StageFluxWeight(solverChoice, level, nrk) > Real(0) && cf_fine_momentum_active(level+1)) {
+            cf_fine_momentum_record(level, 0, 1, time_for_fp - slow_dt_d, time_for_fp,
+                                    S_old[IntVars::cons], S_sum[IntVars::cons], false);
+        }
 
         // Even if we update all the conserved variables we don't need
         // to fillpatch the slow ones every acoustic substep
         apply_bcs(S_sum, time_for_fp, S_sum[IntVars::cons].nGrow(), S_sum[IntVars::xmom].nGrow(),
                   fast_only=true, vel_and_mom_synced=false);
 
-        if (solverChoice.anelastic[level]) {
-            bool have_tb = (thin_xforce[0] || thin_yforce[0] || thin_zforce[0]);
+        if (solverChoice.compressibility_type[level] != CompressibilityType::FullyCompressible) {
+            bool have_tb = (thin_xforce[level] || thin_yforce[level] || thin_zforce[level]);
             if (have_tb) {
                 project_velocity_tb(level, slow_dt, S_sum);
             } else {
-                project_momenta(level, time_for_fp, slow_dt, S_sum);
+                project_momenta(level, time_for_fp, slow_dt, S_sum, true);
             }
         }
     };

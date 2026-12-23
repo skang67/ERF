@@ -4,8 +4,6 @@ erf.prob_name = "Radiation Test"
 max_step  = 100
 stop_time = 100.0
 
-amrex.fpe_trap_invalid = 1
-
 fabarray.mfiter_tile_size = 1024 1024 1024
 
 # PROBLEM SIZE & GEOMETRY
@@ -70,8 +68,8 @@ erf.covmr                  = 1.5e-7
 erf.ch4vmr                 = 1.7e-6
 erf.o2vmr                  = 0.209
 erf.n2vmr                  = 0.7906 
-erf.rrtmgp_file_path       = /home/alattanz/git/data-files
-erf.rrtmgp_coeffs_sw       = rrtmgp-gas-sw-g112.nc #rrtmgp-data-sw-g224-2018-12-04.nc
-erf.rrtmgp_coeffs_lw       = rrtmgp-gas-lw-g128.nc #rrtmgp-data-lw-g256-2018-12-04.nc
+erf.rrtmgp_file_path       = .  # Path to data-files
+erf.rrtmgp_coeffs_sw       = rrtmgp-gas-sw-g112.nc 
+erf.rrtmgp_coeffs_lw       = rrtmgp-gas-lw-g128.nc 
 erf.rrtmgp_cloud_optics_sw = rrtmgp-cloud-optics-coeffs-sw.nc
 erf.rrtmgp_cloud_optics_lw = rrtmgp-cloud-optics-coeffs-lw.nc

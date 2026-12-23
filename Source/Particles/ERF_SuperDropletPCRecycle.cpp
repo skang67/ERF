@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <random>
 #include <AMReX_PlotFileUtil.H>
 #include "ERF_SuperDropletPC.H"
@@ -8,21 +9,22 @@
 using namespace amrex;
 using namespace SDPCDefn;
 
-
 /*! Recycle deactivated particles: particles that have zero multiplicity are
  *  recycled by resetting them to dry aerosol particles and placing them randomly
  *  in the domain. */
 void SuperDropletPC::Recycle ( const int             a_lev,
                                const Vector<MFPtr>&  a_z_phys_nd,
                                const int             a_iter,
-                               const Real            a_dt,
+                               const double                               a_dt,
                                const bool            a_recycle )
 {
     BL_PROFILE("SuperDropletPC::Recycle()");
 
+    amrex::ignore_unused(a_iter, a_dt);
+
     const auto num_sd_deactivated = NumSDDeactivated();
     const auto num_sd = NumSuperDroplets();
-    const auto deac_frac = (num_sd > 0 ? static_cast<Real>(num_sd_deactivated)/static_cast<Real>(num_sd) : 0.0);
+    const auto deac_frac = (num_sd > 0 ? static_cast<Real>(num_sd_deactivated)/static_cast<Real>(num_sd) : Real(0));
 
     int flag = 0;
     if (deac_frac > m_deac_threshold) { flag = 1; }
@@ -31,16 +33,20 @@ void SuperDropletPC::Recycle ( const int             a_lev,
 
     if (m_save_inactive) {
 #ifndef ERF_USE_NETCDF
-        const auto& geom = Geom(m_lev);
+        const auto& geom = Geom(a_lev);
 
         using SrcData = SuperDropletPC::ParticleTileType::ConstParticleTileDataType;
         std::string name = "deactivated_particles";
+        // Wrap the copy in zeta<->physical-z conversion so the dumped
+        // plotfile holds physical z, matching the main plotfile convention.
+        this->ConvertZetaToZ(a_z_phys_nd);
         auto tmp = this->make_alike<amrex::PinnedArenaAllocator>();
         tmp.copyParticles(*this, [=] AMREX_GPU_HOST_DEVICE (const SrcData& a_src, int i)
                           {
                               auto ai = a_src.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
                               return (ai == 0);
                           }, true);
+        this->ConvertZToZeta(a_z_phys_nd);
 
         char iter_str[12]; snprintf(iter_str, sizeof(iter_str), "%05d", a_iter+1);
         std::string fname = "deac_SD_" + std::string(iter_str);
@@ -96,19 +102,35 @@ void SuperDropletPC::Recycle ( const int             a_lev,
         const auto init_r = *(m_initializations[init_idx]);
         const auto sampled_multiplicity = init_r.sampledMultiplicity();
 
-        const auto ctx = buildProcessContext(a_lev);
-        const auto dx_h = Geom(m_lev).CellSize();
-        const Real cell_volume = dx_h[0]*dx_h[1]*dx_h[2];
+        const auto proc_ctx = buildProcessContext(a_lev);
+        const auto dx_h = Geom(a_lev).CellSize();
+        // recycled super-droplets land uniformly in physical space: one multiplicity, from the mean cell volume
+        const Real cell_volume = m_variable_dz ? meanCellVolume(a_lev, *a_z_phys_nd[a_lev])
+                                               : dx_h[0]*dx_h[1]*dx_h[2];
 
-        // number of super-droplets per cell
-        int num_sd_per_cell = m_num_sd_per_cell;
-        // number of physical particles per cell
-        Real num_par_per_cell = zero;
-        for (int i = 0; i < m_num_initializations; i++) {
-            num_par_per_cell += m_initializations[i]->numParticlesPerCell(cell_volume);
-        }
+        const Box& dom = Geom(a_lev).Domain();
+        const int  k_max = dom.bigEnd(AMREX_SPACEDIM-1) - dom.smallEnd(AMREX_SPACEDIM-1);
+        const MFPtr& z_height = a_z_phys_nd[a_lev];
+
         // average multiplicity
-        auto mult_avg = num_par_per_cell / num_sd_per_cell;
+        Real mult_avg = zero;
+        // split/merge tag: this level's, or level 0's when a super-droplet density sets the
+        // multiplicity (as for initial super-droplets)
+        int recycle_tag = a_lev + 1;
+        if (m_variable_dz) {
+            const auto init_counts = initCellCountsHost();
+            mult_avg = SD_init_multiplicity(init_counts.data(), static_cast<int>(init_counts.size()), cell_volume);
+            for (const auto& c : init_counts) { if (c.densityMode()) { recycle_tag = 1; } }
+        } else {
+            // number of super-droplets per cell
+            const int num_sd_per_cell = m_num_sd_per_cell;
+            // number of physical particles per cell
+            Real num_par_per_cell = zero;
+            for (int i = 0; i < m_num_initializations; i++) {
+                num_par_per_cell += m_initializations[i]->numParticlesPerCell(cell_volume);
+            }
+            mult_avg = num_par_per_cell / num_sd_per_cell;
+        }
 
         Long np_recycle_total = 0;
 
@@ -119,29 +141,47 @@ void SuperDropletPC::Recycle ( const int             a_lev,
         const auto z_min = m_recyc_zmin;
         const auto z_max = m_recyc_zmax;
 
-        forEachParticleTile(a_lev, ctx,
-            [&](ParIterType& /*pti*/, int /*grid*/, ParticleType* p_pbox,
+        forEachParticleTile(a_lev, proc_ctx,
+            [&,one_d=one,zero_d=zero](ParIterType& /*pti*/, int grid, ParticleType* p_pbox,
                 const SDProcess::ParticlePointers& ptrs,
                 const SDProcess::ProcessContext& ctx)
         {
             const int np = ptrs.num_particles;
+            auto zheight = (*z_height)[grid].array();
+            // zeta_from_z below reads this grid's terrain columns, so the
+            // sampled (x,y) must stay inside them
+            const Box& zbx = (*z_height)[grid].box();
+            const Real gx_lo = ctx.plo[0] + Real(zbx.smallEnd(0)  )/ctx.dxi[0];
+            const Real gx_hi = ctx.plo[0] + Real(zbx.bigEnd(0)    )/ctx.dxi[0];
+            const Real gy_lo = ctx.plo[1] + Real(zbx.smallEnd(1)  )/ctx.dxi[1];
+            const Real gy_hi = ctx.plo[1] + Real(zbx.bigEnd(1)    )/ctx.dxi[1];
 
             // Get sampled aerosol mass values based on initialization
             Gpu::DeviceVector<Real> aerosol_mass_d(ctx.num_aerosols*np);
             Gpu::DeviceVector<Real> multiplicity_d(np);
-            ParticleReal mult_scale = one;
+            ParticleReal mult_scale = one_d;
+#ifdef AMREX_USE_OMP
+#pragma omp critical (erf_sdm_recycle_rndeng)
+#endif
             {
-                Vector<Real> multiplicity_h(np, zero);
+                Vector<Real> multiplicity_h(np, zero_d);
+                Vector<SDSampledWeight> weight_h(sampled_multiplicity ? np : 0);
+                Vector<Real> weight_i(sampled_multiplicity ? np : 0);
+                const Real ndv = init_r.m_numdens * cell_volume;
                 for (int i = 0; i < ctx.num_aerosols; i++) {
                     Vector<Real> aerosol_mass_h;
                     if (sampled_multiplicity) {
+                        std::fill(weight_i.begin(), weight_i.end(), zero_d);
                         init_r.getAerosolDistribution( aerosol_mass_h,
-                                                       multiplicity_h,
+                                                       weight_i,
                                                        cell_volume,
                                                        i,
                                                        np,
                                                        m_aerosol_mat[i]->m_density,
                                                        m_rndeng );
+                        for (int n = 0; n < np; n++) {
+                            weight_h[n].add(init_r.m_aerosol_init_type[i], weight_i[n], ndv);
+                        }
                     } else {
                         init_r.getAerosolDistribution( aerosol_mass_h,
                                                        i,
@@ -155,12 +195,22 @@ void SuperDropletPC::Recycle ( const int             a_lev,
                                aerosol_mass_d.begin() + (i*np) );
                 }
                 if (sampled_multiplicity) {
+                    for (int n = 0; n < np; n++) {
+                        multiplicity_h[n] = weight_h[n].value();
+                    }
                     // compute multiplicity scale
-                    ParticleReal mult_sum = zero;
+                    ParticleReal mult_sum = zero_d;
                     for (int ctr=0; ctr < multiplicity_h.size(); ctr++) {
                         mult_sum += multiplicity_h[ctr];
                     }
-                    mult_scale = np * mult_avg / mult_sum;
+                    Real scale = one_d;
+                    if (SD_sampled_scale(Real(mult_sum), np * mult_avg, scale)) {
+                        mult_scale = scale;
+                    } else {
+                        // weights too small to scale: every sample gets the average
+                        std::fill(multiplicity_h.begin(), multiplicity_h.end(), one_d);
+                        mult_scale = mult_avg;
+                    }
                     // copy to GPU
                     Gpu::copy( Gpu::hostToDevice,
                                multiplicity_h.begin(),
@@ -182,13 +232,30 @@ void SuperDropletPC::Recycle ( const int             a_lev,
                 if (p.id() <= 0) { return; }
                 if (ptrs.active_ptr[i] > 0) { return; }
 
-                // Place particle randomly in domain within specified bounds
-                p.pos(0) = x_min + Random(rnd_engine)*(x_max - x_min);
-                p.pos(1) = y_min + Random(rnd_engine)*(y_max - y_min);
-                p.pos(2) = z_min + Random(rnd_engine)*(z_max - z_min);
+                // Place particle randomly in physical (x, y, z) within the
+                // user-specified bounds. pos(2) gets a provisional zeta from this
+                // grid's columns; placeRecycledParticles sets the final zeta from
+                // the columns of the grid that owns the particle.
+                const Real x_new = x_min + Random(rnd_engine)*(x_max - x_min);
+                const Real y_new = y_min + Random(rnd_engine)*(y_max - y_min);
+                const Real z_new = z_min + Random(rnd_engine)*(z_max - z_min);
+                p.pos(0) = static_cast<ParticleReal>(x_new);
+                p.pos(1) = static_cast<ParticleReal>(y_new);
+                // the terrain lookup must stay inside this grid's columns; the
+                // stored position is unclamped and Redistribute moves the
+                // particle to its owning grid
+                const Real x_ter = amrex::min(amrex::max(x_new, gx_lo), gx_hi);
+                const Real y_ter = amrex::min(amrex::max(y_new, gy_lo), gy_hi);
+                // keep the provisional zeta inside the domain so Redistribute does not remove it
+                const Real zeta_prov = ERF::ParticlePos::zeta_from_z(x_ter, y_ter, z_new,
+                                                                     ctx.plo, ctx.dxi, zheight, k_max);
+                p.pos(AMREX_SPACEDIM-1) = static_cast<ParticleReal>(
+                    amrex::Clamp(zeta_prov, ctx.plo[AMREX_SPACEDIM-1] + myhalf*ctx.dx[AMREX_SPACEDIM-1],
+                                            ctx.phi[AMREX_SPACEDIM-1] - myhalf*ctx.dx[AMREX_SPACEDIM-1]));
 
-                // Set velocities to zero
+                // Set velocities to zero; vz carries the physical height until the particle is placed
                 ptrs.v_ptr[0][i] = ptrs.v_ptr[1][i] = ptrs.v_ptr[2][i] = ptrs.vterm_ptr[i] = zero;
+                ptrs.v_ptr[AMREX_SPACEDIM-1][i] = static_cast<ParticleReal>(z_new);
 
                 // reset all species masses to zero
                 for (int ctr = 0; ctr < ctx.num_species; ctr++) {
@@ -199,6 +266,12 @@ void SuperDropletPC::Recycle ( const int             a_lev,
                 auto water_mass = four_thirds_pi
                                  * water_radius*water_radius*water_radius*ctx.rho_water;
                 ptrs.sp_mass_ptrs[ctx.idx_water][i] = water_mass;
+
+                // Reset ice attributes
+                ptrs.a_ptr[i] = zero;
+                ptrs.c_ptr[i] = zero;
+                ptrs.mrime_ptr[i] = zero;
+                ptrs.nmono_ptr[i] = zero;
 
                 // choose a random index
                 auto j = Random_int(np, rnd_engine);
@@ -216,13 +289,16 @@ void SuperDropletPC::Recycle ( const int             a_lev,
                     ctx.num_species, ctx.num_aerosols, ptrs.sp_sol_arr, ptrs.ae_sol_arr,
                     ptrs.sp_mass_ptrs, ptrs.ae_mass_ptrs, ptrs.sp_rho_arr, ptrs.ae_rho_arr);
 
-                // set as active
-                ptrs.active_ptr[i] = 1;
+                // pending (vz holds the height) until placed, which flips the sign to the split/merge tag
+                ptrs.active_ptr[i] = -recycle_tag;
 
                 // add to count
                 Gpu::Atomic::Add(np_recycle_ptr, Long(1));
             });
             Gpu::synchronize();
+#ifdef AMREX_USE_OMP
+#pragma omp atomic
+#endif
             np_recycle_total += *(np_recycle_buf.copyToHost());
         }); // end forEachParticleTile
 
@@ -230,32 +306,15 @@ void SuperDropletPC::Recycle ( const int             a_lev,
         Print() << "    recycled " << np_recycle_total << " super-droplets.\n";
 
         Redistribute();
-
-        // Update location data for recycled particles
-        const MFPtr& z_height = a_z_phys_nd[a_lev];
-        forEachParticleTile(a_lev, ctx,
-            [&](ParIterType& /*pti*/, int grid, ParticleType* p_pbox,
-                const SDProcess::ParticlePointers& ptrs,
-                const SDProcess::ProcessContext& ctx)
-        {
-            auto zheight = (*z_height)[grid].array();
-
-            ParallelFor(ptrs.num_particles, [=] AMREX_GPU_DEVICE (int i)
-            {
-                ParticleType& p = p_pbox[i];
-                if (p.id() <= 0) { return; }
-                update_location_idata(p,ctx.plo,ctx.dxi,zheight);
-            });
-            Gpu::synchronize();
-        }); // end forEachParticleTile
+        if (np_recycle_total > 0) { placeRecycledParticles(a_z_phys_nd); }
 
     } else {
 
         amrex::Print() << "Removing inactive particles.\n";
 
-        const auto ctx = buildProcessContext(a_lev);
+        const auto proc_ctx = buildProcessContext(a_lev);
 
-        forEachParticleTile(a_lev, ctx,
+        forEachParticleTile(a_lev, proc_ctx,
             [&](ParIterType& /*pti*/, int /*grid*/, ParticleType* p_pbox,
                 const SDProcess::ParticlePointers& ptrs,
                 const SDProcess::ProcessContext& /*ctx*/)
@@ -270,6 +329,84 @@ void SuperDropletPC::Recycle ( const int             a_lev,
 
         Redistribute();
     }
+}
+
+/*! Convert the physical height that recycled super-droplets carry in vz to zeta, using
+ *  the terrain columns of the grid that owns each particle. A particle whose height lies
+ *  outside those columns moves toward its grid with an extrapolated zeta and is placed
+ *  on a later pass. */
+void SuperDropletPC::placeRecycledParticles ( const Vector<MFPtr>& a_z_phys_nd )
+{
+    BL_PROFILE("SuperDropletPC::placeRecycledParticles()");
+
+    const int max_passes = 8;
+    for (int pass = 0; pass < max_passes; pass++) {
+
+        Long num_pending = 0;
+
+        for (int lev = 0; lev <= finestLevel(); lev++) {
+
+            const auto proc_ctx = buildProcessContext(lev);
+            const Box& dom = Geom(lev).Domain();
+            const int  k_max = dom.bigEnd(AMREX_SPACEDIM-1) - dom.smallEnd(AMREX_SPACEDIM-1);
+            const MFPtr& z_height = a_z_phys_nd[lev];
+
+            forEachParticleTile(lev, proc_ctx,
+                [&](ParIterType& /*pti*/, int grid, ParticleType* p_pbox,
+                    const SDProcess::ParticlePointers& ptrs,
+                    const SDProcess::ProcessContext& ctx)
+            {
+                const auto zheight = (*z_height)[grid].const_array();
+                const int k_lo = amrex::max(0,     zheight.begin[2]);
+                const int k_hi = amrex::min(k_max, zheight.end[2] - 2);
+
+                Gpu::Buffer<Long> np_pending_buf({0});
+                auto* np_pending_ptr = np_pending_buf.data();
+
+                ParallelFor(ptrs.num_particles, [=] AMREX_GPU_DEVICE (int i) noexcept
+                {
+                    ParticleType& p = p_pbox[i];
+                    if (p.id() <= 0) { return; }
+                    if (ptrs.active_ptr[i] >= 0) { return; }
+
+                    const Real x = static_cast<Real>(p.pos(0));
+                    const Real y = static_cast<Real>(p.pos(1));
+                    const Real z = static_cast<Real>(ptrs.v_ptr[AMREX_SPACEDIM-1][i]);
+                    const Real zeta = ERF::ParticlePos::zeta_from_z(x, y, z, ctx.plo, ctx.dxi, zheight, k_max);
+
+                    // zeta_from_z extrapolates beyond this grid's columns, which is final
+                    // only past the bottom or top of the domain
+                    const bool below = (k_lo > 0)
+                        && (z < ERF::ParticlePos::z_face_at_xy(x, y, k_lo, ctx.plo, ctx.dxi, zheight));
+                    const bool above = (k_hi < k_max)
+                        && (z >= ERF::ParticlePos::z_face_at_xy(x, y, k_hi+1, ctx.plo, ctx.dxi, zheight));
+
+                    if (below || above) {
+                        // keep the estimate inside the domain so Redistribute does not remove it
+                        p.pos(AMREX_SPACEDIM-1) = static_cast<ParticleReal>(
+                            amrex::Clamp(zeta, ctx.plo[AMREX_SPACEDIM-1] + myhalf*ctx.dx[AMREX_SPACEDIM-1],
+                                               ctx.phi[AMREX_SPACEDIM-1] - myhalf*ctx.dx[AMREX_SPACEDIM-1]));
+                        Gpu::Atomic::Add(np_pending_ptr, Long(1));
+                    } else {
+                        p.pos(AMREX_SPACEDIM-1) = static_cast<ParticleReal>(zeta);
+                        ptrs.v_ptr[AMREX_SPACEDIM-1][i] = zero;
+                        ptrs.active_ptr[i] = -ptrs.active_ptr[i];
+                    }
+                });
+                Gpu::synchronize();
+#ifdef AMREX_USE_OMP
+#pragma omp atomic
+#endif
+                num_pending += *(np_pending_buf.copyToHost());
+            });
+        }
+
+        ParallelDescriptor::ReduceLongSum( &num_pending, 1 );
+        Redistribute();
+        if (num_pending == 0) { return; }
+    }
+    amrex::Abort("SuperDropletPC::placeRecycledParticles() - recycled super-droplets still unplaced after "
+                 + std::to_string(max_passes) + " passes");
 }
 
 #endif

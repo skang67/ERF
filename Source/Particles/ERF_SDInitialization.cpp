@@ -17,7 +17,7 @@ void SDInitProperties::setDefaults ( const amrex::Geometry& a_geom,
         m_init_particle_p2[i] = a_geom.ProbHi(i);
     }
 
-    m_num_species = a_species_mat.size();
+    m_num_species = static_cast<int>(a_species_mat.size());
     m_mass_species_min.resize(m_num_species);
     m_mass_species_max.resize(m_num_species);
     m_mass_species_mean.resize(m_num_species);
@@ -48,7 +48,7 @@ void SDInitProperties::setDefaults ( const amrex::Geometry& a_geom,
         m_radius_species_geom_std[i] = two;
     }
 
-    m_num_aerosols = a_aerosol_mat.size();
+    m_num_aerosols = static_cast<int>(a_aerosol_mat.size());
     m_mass_aerosol_min.resize(m_num_aerosols);
     m_mass_aerosol_max.resize(m_num_aerosols);
     m_mass_aerosol_mean.resize(m_num_aerosols);
@@ -73,7 +73,7 @@ void SDInitProperties::setDefaults ( const amrex::Geometry& a_geom,
     m_mult_type = SDMultiplicityType::sampled;
 }
 
-void SDInitProperties::readInputs ( const std::string& a_prefix,
+void SDInitProperties::readInputs ( SDInputs& a_in,
                                     const std::string& a_key,
                                     const amrex::Geometry& a_geom,
                                     const MatVec& a_species_mat,
@@ -83,29 +83,29 @@ void SDInitProperties::readInputs ( const std::string& a_prefix,
     amrex::ignore_unused(a_geom);
     using namespace amrex;
 
-    amrex::ParmParse pp(a_prefix);
-    pp.query(std::string(a_key+"distribution_type").c_str(), m_type);
-    pp.query("maximum_multiplicity", m_max_multiplicity);
-    pp.query("multiplicity_type", m_mult_type);
+    a_in.query(std::string(a_key+"distribution_type").c_str(), m_type);
+    a_in.query("maximum_multiplicity", m_max_multiplicity);
+    a_in.query("multiplicity_type", m_mult_type);
+    a_in.query("ice_apparent_density", m_ice_app_density);
 
-    pp.query(std::string(a_key+"particles_per_cell").c_str(), m_ppc);
+    m_ppc_from_inputs = a_in.query(std::string(a_key+"particles_per_cell").c_str(), m_ppc);
 
     if (m_type == SDInitShape::uniform) {
 
-        pp.queryAdd("particle_box_lo", m_init_particle_p1, AMREX_SPACEDIM);
+        a_in.queryarr("particle_box_lo", m_init_particle_p1, AMREX_SPACEDIM);
         AMREX_ASSERT(m_init_particle_p1.size() == AMREX_SPACEDIM);
 
-        pp.queryAdd("particle_box_hi", m_init_particle_p2, AMREX_SPACEDIM);
+        a_in.queryarr("particle_box_hi", m_init_particle_p2, AMREX_SPACEDIM);
         AMREX_ASSERT(m_init_particle_p2.size() == AMREX_SPACEDIM);
 
         m_particle_domain.setLo(m_init_particle_p1);
         m_particle_domain.setHi(m_init_particle_p2);
     } else if (m_type == SDInitShape::bubble){
 
-        pp.queryAdd("particle_bubble_center", m_init_particle_p1, AMREX_SPACEDIM);
+        a_in.queryarr("particle_bubble_center", m_init_particle_p1, AMREX_SPACEDIM);
         AMREX_ASSERT(m_init_particle_p1.size() == AMREX_SPACEDIM);
 
-        pp.queryAdd("particle_bubble_radius", m_init_particle_p2, AMREX_SPACEDIM);
+        a_in.queryarr("particle_bubble_radius", m_init_particle_p2, AMREX_SPACEDIM);
         AMREX_ASSERT(m_init_particle_p2.size() == AMREX_SPACEDIM);
 
         m_particle_domain.setLo(m_init_particle_p1);
@@ -115,134 +115,171 @@ void SDInitProperties::readInputs ( const std::string& a_prefix,
     for (int i = 0; i < m_num_species; i++) {
         {
             std::string key = a_key+"species_distribution_type_"+getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_species_init_type[i]);
+            a_in.query(key.c_str(), m_species_init_type[i]);
         }
         {
             std::string key = a_key+"species_min_mass_" + getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_mass_species_min[i]);
+            a_in.query(key.c_str(), m_mass_species_min[i]);
         }
         {
             std::string key = a_key+"species_mean_mass_" + getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_mass_species_mean[i]);
+            a_in.query(key.c_str(), m_mass_species_mean[i]);
         }
         {
             m_mass_species_max[i] = 5 * m_mass_species_mean[i]; // default
             std::string key = a_key+"species_max_mass_" + getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_mass_species_max[i]);
+            a_in.query(key.c_str(), m_mass_species_max[i]);
         }
         {
             std::string key = a_key+"species_min_radius_" + getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_radius_species_min[i]);
+            a_in.query(key.c_str(), m_radius_species_min[i]);
         }
         {
             std::string key = a_key+"species_max_radius_" + getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_radius_species_max[i]);
+            a_in.query(key.c_str(), m_radius_species_max[i]);
         }
         {
             std::string key = a_key+"species_mean_radius_" + getEnumNameString(a_species_mat[i]->m_name);
-            pp.query(key.c_str(), m_radius_species_mean[i]);
+            a_in.query(key.c_str(), m_radius_species_mean[i]);
         }
         {
-            std::string key_std = a_key+"species_std_radius_" + getEnumNameString(a_species_mat[i]->m_name);
+            std::string key_std  = a_key+"species_std_radius_" + getEnumNameString(a_species_mat[i]->m_name);
             std::string key_gstd = a_key+"species_geomstd_radius_" + getEnumNameString(a_species_mat[i]->m_name);
-            if (pp.contains(key_std.c_str()) && pp.contains(key_gstd.c_str())) {
-                amrex::Abort("Cannot specify BOTH initial_species_std_radius and initial_species_geomstd_radius");
+
+            // The two spellings are alternatives: std_radius is the log of the
+            // geometric std, geomstd_radius is the geometric std itself. Ask the
+            // resolver whether each came from the input file rather than whether the
+            // name is present in the table, so a recorded default cannot masquerade
+            // as a user setting.
+            amrex::Real std_val  = amrex::Real(0.0);
+            amrex::Real gstd_val = m_radius_species_geom_std[i];
+            const bool has_std  = a_in.query(key_std,  std_val,  false);
+            const bool has_gstd = a_in.query(key_gstd, gstd_val, false);
+            if (has_std && has_gstd) {
+                amrex::Abort("Cannot specify BOTH "+key_std+" and "+key_gstd);
             }
-            if (pp.contains(key_std.c_str())) {
-                pp.get(key_std.c_str(), m_radius_species_geom_std[i]);
-                m_radius_species_geom_std[i] = std::exp(m_radius_species_geom_std[i]);
-            } else {
-                pp.query(key_gstd.c_str(), m_radius_species_geom_std[i]);
-            }
+            m_radius_species_geom_std[i] = has_std ? std::exp(std_val) : gstd_val;
+            if (!has_std && !has_gstd) { a_in.record(key_gstd, m_radius_species_geom_std[i]); }
         }
     }
 
     for (int i = 0; i < m_num_aerosols; i++) {
         {
             std::string key = a_key+"aerosol_distribution_type_"+getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_aerosol_init_type[i]);
+            a_in.query(key.c_str(), m_aerosol_init_type[i]);
         }
         {
             std::string key = a_key+"aerosol_min_mass_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_mass_aerosol_min[i]);
+            a_in.query(key.c_str(), m_mass_aerosol_min[i]);
         }
         {
             std::string key = a_key+"aerosol_mean_mass_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_mass_aerosol_mean[i]);
+            a_in.query(key.c_str(), m_mass_aerosol_mean[i]);
         }
         {
             m_mass_aerosol_max[i] = 5 * m_mass_aerosol_mean[i]; // default
             std::string key = a_key+"aerosol_max_mass_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_mass_aerosol_max[i]);
+            a_in.query(key.c_str(), m_mass_aerosol_max[i]);
         }
         {
             std::string key = a_key+"aerosol_min_radius_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_radius_aerosol_min[i]);
+            a_in.query(key.c_str(), m_radius_aerosol_min[i]);
         }
         {
             std::string key = a_key+"aerosol_max_radius_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_radius_aerosol_max[i]);
+            a_in.query(key.c_str(), m_radius_aerosol_max[i]);
         }
         {
             std::string key = a_key+"aerosol_mean_radius_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            pp.query(key.c_str(), m_radius_aerosol_mean[i]);
+            a_in.query(key.c_str(), m_radius_aerosol_mean[i]);
         }
         {
-            std::string key_std = a_key+"aerosol_std_radius_" + getEnumNameString(a_aerosol_mat[i]->m_name);
+            std::string key_std  = a_key+"aerosol_std_radius_" + getEnumNameString(a_aerosol_mat[i]->m_name);
             std::string key_gstd = a_key+"aerosol_geomstd_radius_" + getEnumNameString(a_aerosol_mat[i]->m_name);
-            if (pp.contains(key_std.c_str()) && pp.contains(key_gstd.c_str())) {
-                amrex::Abort("Cannot specify BOTH initial_species_std_radius and initial_species_geomstd_radius");
+
+            // The two spellings are alternatives: std_radius is the log of the
+            // geometric std, geomstd_radius is the geometric std itself. Ask the
+            // resolver whether each came from the input file rather than whether the
+            // name is present in the table, so a recorded default cannot masquerade
+            // as a user setting.
+            amrex::Real std_val  = amrex::Real(0.0);
+            amrex::Real gstd_val = m_radius_aerosol_geom_std[i];
+            const bool has_std  = a_in.query(key_std,  std_val,  false);
+            const bool has_gstd = a_in.query(key_gstd, gstd_val, false);
+            if (has_std && has_gstd) {
+                amrex::Abort("Cannot specify BOTH "+key_std+" and "+key_gstd);
             }
-            if (pp.contains(key_std.c_str())) {
-                pp.get(key_std.c_str(), m_radius_aerosol_geom_std[i]);
-                m_radius_aerosol_geom_std[i] = std::exp(m_radius_aerosol_geom_std[i]);
-            } else {
-                pp.query(key_gstd.c_str(), m_radius_aerosol_geom_std[i]);
-            }
+            m_radius_aerosol_geom_std[i] = has_std ? std::exp(std_val) : gstd_val;
+            if (!has_std && !has_gstd) { a_in.record(key_gstd, m_radius_aerosol_geom_std[i]); }
         }
     }
 
 }
 
-void SDInitialization::readInputs ( const std::string& a_prefix,
+void SDInitialization::readInputs ( SDInputs& a_in,
                                     const amrex::Geometry& a_geom,
                                     const MatVec& a_species_mat,
                                     const MatVec& a_aerosol_mat )
 {
     BL_PROFILE("SDInitialization::readInputs");
 
-    SDInitProperties::readInputs( a_prefix, "initial_", a_geom, a_species_mat, a_aerosol_mat);
+    SDInitProperties::readInputs( a_in, "initial_", a_geom, a_species_mat, a_aerosol_mat);
 
     amrex::ignore_unused(a_geom);
     using namespace amrex;
 
-    amrex::ParmParse pp(a_prefix);
-    pp.query("initial_number_density", this->m_numdens);
-    pp.query("initial_super_droplet_density", m_numdens_sd_init);
+    a_in.query("initial_number_density", this->m_numdens);
+    a_in.query("initial_super_droplet_density", m_numdens_sd_init);
 }
 
-void SDInjection::readInputs ( const std::string& a_prefix,
+void SDInjection::readInputs ( SDInputs& a_in,
                                const amrex::Geometry& a_geom,
                                const MatVec& a_species_mat,
                                const MatVec& a_aerosol_mat,
-                               const amrex::Real a_dt )
+                               const double a_dt )
 {
     BL_PROFILE("SDInjection::readInputs");
 
-    SDInitProperties::readInputs( a_prefix, "", a_geom, a_species_mat, a_aerosol_mat);
+    SDInitProperties::readInputs( a_in, "", a_geom, a_species_mat, a_aerosol_mat);
 
-    amrex::ignore_unused(a_geom);
+    amrex::ignore_unused(a_dt);
     using namespace amrex;
 
-    amrex::ParmParse pp(a_prefix);
-    pp.query("rate", m_inj_rate);
-    pp.query("sd_rate", m_sd_inj_rate);
-    pp.query("t_start", m_tstart);
-    pp.query("t_stop", m_tstop);
-    pp.queryarr("domain_velocity", m_domain_vel);
+    m_prefix = a_in.m_block_name;
+    a_in.query("rate", m_inj_rate);
+    m_sd_specified = a_in.query("sd_rate", m_sd_inj_rate);
+    m_mm_specified = a_in.query("min_multiplicity", m_min_multiplicity);
+    a_in.query("t_start", m_tstart);
+    a_in.query("t_stop", m_tstop);
+    a_in.queryarr("domain_velocity", m_domain_vel);
+    a_in.query("fractional_tol", m_frac_tol);
 
-    this->m_numdens = m_inj_rate * a_dt;
-    m_numdens_sd = (m_sd_inj_rate > 0 ? std::max(m_sd_inj_rate*a_dt, one) : -1);
+    // Cell volume of the injection level, used to accumulate the per-cell count.
+    const auto dx = a_geom.CellSize();
+    m_cell_volume = dx[0]*dx[1]*dx[2];
+    m_box_volume  = this->volume();
+
+    // Injection mode: an explicit particles_per_cell selects the legacy per-cell
+    // path; otherwise inject in per-box high-multiplicity mode. The effective SD
+    // injection rate is taken from sd_rate or rate/min_multiplicity; if both are
+    // specified, the one giving fewer super-droplets (lower SD rate) is used.
+    // SDInitProperties::readInputs already read this key and published whether it
+    // came from the input file; reading it again here would find the default that
+    // read recorded and report it as user-specified.
+    m_ppc_specified = m_ppc_from_inputs;
+    m_perbox = !m_ppc_specified;
+    if (m_perbox) {
+        if (m_sd_specified && m_mm_specified) {
+            m_eff_sd_rate    = std::min(m_sd_inj_rate, m_inj_rate / m_min_multiplicity);
+            m_both_specified = true;
+        } else if (m_sd_specified) {
+            m_eff_sd_rate    = m_sd_inj_rate;
+            m_both_specified = false;
+        } else {
+            m_eff_sd_rate    = m_inj_rate / m_min_multiplicity;
+            m_both_specified = false;
+        }
+    }
 }
 
 void SDInitProperties::printParameters ( const MatVec& a_species_mat,
@@ -257,7 +294,7 @@ void SDInitProperties::printParameters ( const MatVec& a_species_mat,
     Print() << "    Multiplicity type: " << amrex::getEnumNameString(m_mult_type) << "\n";
     Print() << "    Particles per cell: " << m_ppc << "\n";
 
-    Print() << "    Vapour/Condensate Species material:\n";
+    Print() << "    Vapor/Condensate Species material:\n";
     for (unsigned long i=0; i < a_species_mat.size(); i++) {
         Print() << "        "
                 << getEnumNameString(a_species_mat[i]->m_name)
@@ -269,6 +306,8 @@ void SDInitProperties::printParameters ( const MatVec& a_species_mat,
                     << ", mean=" << m_mass_species_mean[i]
                     << ", max=" << m_mass_species_max[i];
             AMREX_ALWAYS_ASSERT(m_mass_species_min[i] >= zero);
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_mass_species_min[i] > zero || !sampledMultiplicity(),
+                "A sampled exponential species needs a positive min_mass");
             AMREX_ALWAYS_ASSERT(m_mass_species_max[i] >= m_mass_species_min[i]);
             AMREX_ALWAYS_ASSERT(    (m_mass_species_mean[i] >= m_mass_species_min[i])
                                  && (m_mass_species_mean[i] <= m_mass_species_max[i]) );
@@ -297,7 +336,7 @@ void SDInitProperties::printParameters ( const MatVec& a_species_mat,
                     << " (distribution: " << getEnumNameString(m_aerosol_init_type[i]);
             if (m_aerosol_init_type[i] == SDDistributionType::mass_constant) {
                 Print() << ", value=" << m_mass_aerosol_mean[i];
-                AMREX_ALWAYS_ASSERT(m_mass_aerosol_mean[i] > zero);
+                AMREX_ALWAYS_ASSERT(m_mass_aerosol_mean[i] >= zero);
             } else if (m_aerosol_init_type[i] == SDDistributionType::mass_exponential) {
                 Print() << ", min=" << m_mass_aerosol_min[i]
                         << ", mean=" << m_mass_aerosol_mean[i]
@@ -322,6 +361,18 @@ void SDInitProperties::printParameters ( const MatVec& a_species_mat,
             }
             Print() << ")" << "\n";
         }
+
+        // At least one aerosol must carry non-zero dry mass; individual aerosols
+        // may be empty (e.g. a pure-CCN mode with no dust core).
+        bool any_aerosol_nonzero = false;
+        for (unsigned long i=0; i < a_aerosol_mat.size(); i++) {
+            if (m_aerosol_init_type[i] == SDDistributionType::mass_constant) {
+                if (m_mass_aerosol_mean[i] > zero) { any_aerosol_nonzero = true; }
+            } else {
+                any_aerosol_nonzero = true;
+            }
+        }
+        AMREX_ALWAYS_ASSERT(any_aerosol_nonzero);
     }
 }
 
@@ -343,8 +394,23 @@ void SDInjection::printParameters ( const MatVec& a_species_mat,
             << m_domain_vel[0] << ","
             << m_domain_vel[1] << ","
             << m_domain_vel[2] << "\n"
-            << "    Time (start, stop) [s]: " << m_tstart << ", " << m_tstop << "\n"
-            << "    SD injection rate: " << m_sd_inj_rate << "\n";
+            << "    Time (start, stop) [s]: " << m_tstart << ", " << m_tstop << "\n";
+    if (m_perbox) {
+        if (m_both_specified) {
+            Print() << "    Warning: sd_rate and min_multiplicity both specified for "
+                    << m_prefix << "\n";
+        }
+        Print() << "    Injection mode: per-box high-multiplicity\n"
+                << "    SD injection rate (specified): " << m_sd_inj_rate << "\n"
+                << "    Minimum multiplicity: " << m_min_multiplicity << "\n"
+                << "    Effective SD injection rate (# m^{-3} s^{-1}): " << m_eff_sd_rate << "\n"
+                << "    Implied multiplicity: "
+                << (m_eff_sd_rate > zero ? m_inj_rate / m_eff_sd_rate : zero) << "\n";
+    } else {
+        Print() << "    Injection mode: per-cell (particles_per_cell)\n"
+                << "    SD injection rate: " << m_sd_inj_rate << "\n";
+    }
+    Print() << "    Fractional-accumulation tolerance: " << m_frac_tol << "\n";
     SDInitProperties::printParameters(a_species_mat, a_aerosol_mat);
 }
 
@@ -393,7 +459,7 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
 }
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-static amrex::Real SD_erfinv(const amrex::Real x) {
+static amrex::Real SD_erfinv (const amrex::Real x) {
     amrex::Real a = amrex::Real(0.147);
     amrex::Real eps = std::numeric_limits<amrex::Real>::epsilon();
     amrex::Real term = std::log(1 - x * x + eps);
@@ -420,23 +486,24 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
     a_mass.resize(a_np);
     AMREX_ALWAYS_ASSERT(static_cast<amrex::Long>(a_mult.size()) == a_np);
     if (a_init_type == SDDistributionType::mass_constant) {
-        std::uniform_real_distribution<> urd(zero, one);
+        std::uniform_real_distribution<amrex::Real> urd(zero, one);
         for (int n = 0; n < a_np; n++) {
             a_mass[n] = a_mass_mean;
             a_mult[n] += urd(a_rng); // initially this will be a non-integer; later we will rescale to an integer.
         }
     } else if (a_init_type == SDDistributionType::mass_exponential) {
-        std::uniform_real_distribution<> urd(zero, one);
+        std::uniform_real_distribution<amrex::Real> urd(zero, one);
         auto delta = a_mass_mean - a_mass_min;
         auto lnrng = std::log(a_mass_max) - std::log(a_mass_min);
         auto lnmin = std::log(a_mass_min);
         for (int n = 0; n < a_np; n++) {
             auto tmp = lnmin + urd(a_rng) * lnrng;
             a_mass[n] = std::exp(tmp);
-            a_mult[n] += (m_numdens * a_dV) * std::exp(-a_mass[n] / delta);
+            a_mult[n] += (m_numdens * a_dV) * (a_mass[n] / delta)
+                       * std::exp(-(a_mass[n] - a_mass_min) / delta);
         }
     } else if (a_init_type == SDDistributionType::radius_log_normal) {
-        std::uniform_real_distribution<> urd(zero, one);
+        std::uniform_real_distribution<amrex::Real> urd(zero, one);
         auto sigma = std::log(a_radius_gstd);
         auto mu = a_radius_mean;
         auto lnrng = std::log(a_radius_max) - std::log(a_radius_min);
@@ -446,14 +513,14 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
             auto dry_r = std::exp(tmp);
             a_mass[n] = four_thirds_pi * dry_r * dry_r * dry_r * a_density;
             auto term = std::exp(-std::log(dry_r/mu)*std::log(dry_r/mu)/(two*sigma*sigma));
-            a_mult[n] += ( m_numdens * a_dV ) / (sigma*std::sqrt(2*PI)) * term;
+            a_mult[n] += ( m_numdens * a_dV ) / (sigma*std::sqrt(amrex::Real(2)*PI)) * term;
         }
     } else if (a_init_type == SDDistributionType::radius_lognormal_autorange) {
-        std::uniform_real_distribution<> urd(zero, one);
+        std::uniform_real_distribution<amrex::Real> urd(zero, one);
         auto sigma = std::log(a_radius_gstd);
         auto mu = a_radius_mean;
         // automatically find the min and max radius of superdroplets, using Dziekan & Pawlowska 2017
-        auto rmin = 1e-9;
+        auto rmin = amrex::Real(1e-9);
         auto rmax = one;
         auto dlnr = (std::log(rmax) - std::log(rmin)) / a_np;
         auto P_min = zero;
@@ -470,8 +537,8 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
             if (P_min <= tol) {
                 rmin = rmin * amrex::Real(1.01);
             }
-            P_min = (1 + std::erf((std::log(rmin / mu)) / sigma / std::sqrt(2))) / 2;
-            P_max = (1 + std::erf((std::log(rmax / mu)) / sigma / std::sqrt(2))) / 2;
+            P_min = (one + std::erf((std::log(rmin / mu)) / sigma / std::sqrt(amrex::Real(2)))) / amrex::Real(2);
+            P_max = (one + std::erf((std::log(rmax / mu)) / sigma / std::sqrt(amrex::Real(2)))) / amrex::Real(2);
         }
         dlnr = (std::log(rmax) - std::log(rmin));
         amrex::Print() << "Range: rmin =" << rmin << ", rmax = " << rmax << ", dlnr = " << dlnr << "\n";
@@ -484,17 +551,18 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
             auto dry_r = std::exp(tmp);
             tmp_mass[n] = four_thirds_pi * dry_r * dry_r * dry_r * a_density;
             auto term = std::exp(-std::log(dry_r/mu)*std::log(dry_r/mu)/(two*sigma*sigma));
-            tmp_mult[n] =  (m_numdens * a_dV)/ (sigma*std::sqrt(2*PI)) * term;
+            tmp_mult[n] =  (m_numdens * a_dV)/ (sigma*std::sqrt(amrex::Real(2)*PI)) * term;
         }
 
         // initialize the tail using approximate erfinv
         amrex::Print() << "Initializing tail: " << a_np_tail << " particles\n";
-        auto tail_mult = std::exp(-std::log(rmax/mu)*std::log(rmax/mu)/(two*sigma*sigma)) / (sigma*std::sqrt(2*PI));
+        auto tail_mult = std::exp(-std::log(rmax/mu)*std::log(rmax/mu)/(two*sigma*sigma)) / (sigma*std::sqrt(amrex::Real(2)*PI));
         for (int n = 0; n < a_np_tail; n++) {
-            int sd_id = static_cast<int>(std::round(urd(a_rng) * a_np));
+            int sd_id = amrex::min(static_cast<int>(std::round(urd(a_rng) * a_np)), a_np-1);
+            AMREX_ASSERT(sd_id >= 0 && sd_id < a_np);
             auto tmp = P_max + (one - P_max) * urd(a_rng);
-            auto tmp2 = SD_erfinv(2 * tmp - 1);
-            auto dry_r = mu * std::exp(sigma * std::sqrt(2) * tmp2);
+            auto tmp2 = SD_erfinv(amrex::Real(2) * tmp - amrex::Real(1));
+            auto dry_r = mu * std::exp(sigma * std::sqrt(amrex::Real(2)) * tmp2);
             tmp_mass[sd_id] = four_thirds_pi * dry_r * dry_r * dry_r * a_density;
             // set the multiplicity to the same as for the 99th percentile aerosol
             tmp_mult[sd_id] = (m_numdens * a_dV) * tail_mult;
@@ -502,7 +570,7 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
         // Update SD multiplicity and mass with the initialized main + tail distribution
         for (int n = 0; n < a_np; n++) {
             a_mult[n] += tmp_mult[n];
-            a_mass[n] += tmp_mass[n];
+            a_mass[n] = tmp_mass[n];
         }
         amrex::Print() << "Done sampling\n";
     } else {
@@ -510,7 +578,7 @@ void SDInitProperties::getDistribution ( amrex::Vector<amrex::Real>& a_mass,
     }
 }
 
-SDDistributionParams SDInitProperties::makeDistributionParams(
+SDDistributionParams SDInitProperties::makeDistributionParams (
     SDDistributionType a_init_type,
     amrex::Real a_mass_min,
     amrex::Real a_mass_max,

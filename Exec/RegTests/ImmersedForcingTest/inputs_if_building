@@ -5,11 +5,10 @@ stop_time = 1800
 amrex.fpe_trap_invalid = 1
 
 fabarray.mfiter_tile_size = 1024 1024 1024
-
+    
 # PROBLEM SIZE & GEOMETRY
 geometry.prob_extent =  640     640    640
 amr.n_cell           =  128     128    128
-
 
 geometry.is_periodic = 1 1 0
 
@@ -56,7 +55,6 @@ erf.rayleigh_damp_T = true
 prob.dampcoef = 0.2 # [1/s] following FastEddy
 prob.zdamp = 300. # from model top"
 
-
 # INITIALIZATION 
 erf.init_type           = "input_sounding"
 erf.input_sounding_file = "input_sounding_CBL"
@@ -65,8 +63,7 @@ erf.input_sounding_file = "input_sounding_CBL"
 erf.buildings_type = ImmersedForcing
 erf.buildings_file_name = skyscraper_5m_128x128.txt
 erf.immersed_forcing_substep = true
-erf.if_Cd_momentum = 500.0
-erf.if_Cd_scalar   =  50.0
+eb2.small_volfrac = 0.005
 
 # Coriolis parameter f = 
 erf.use_coriolis = true
@@ -76,8 +73,3 @@ erf.rotational_time_period = 86400.0
 # Geostrophic wind 
 erf.abl_driver_type = "GeostrophicWind"
 erf.abl_geo_wind = 8.0 0.0 0.0
-
-# Higher values of perturbations lead to instability
-# Instability seems to be coming from BC
-prob.T_0_Pert_Mag    = 0.5 # [K]
-prob.pert_ref_height = 500. # [m]

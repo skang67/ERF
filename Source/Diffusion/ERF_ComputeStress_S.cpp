@@ -22,11 +22,12 @@ using namespace amrex;
  * @param[in,out] tau31 31 strain -> stress
  * @param[in,out] tau32 32 strain -> stress
  * @param[in]  er_arr expansion rate
- * @param[in]  z_nd nodal array of physical z heights
- * @param[in]  dxInv inverse cell size array
+ * @param[in]  mf_mx x map factor at cell centers
+ * @param[in]  mf_vx x map factor at y-faces
+ * @param[in]  mf_my y map factor at cell centers
+ * @param[in]  mf_uy y map factor at x-faces
  * @param[in,out] tau13i contribution to stress from du/dz
  * @param[in,out] tau23i contribution to stress from dv/dz
- * @param[in,out] tau33i contribution to stress from dw/dz
  */
 void
 ComputeStressConsVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
@@ -37,14 +38,11 @@ ComputeStressConsVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
                          Array4<Real>& tau23, Array4<Real>& tau32,
                          const Array4<const Real>& er_arr,
                          const Array4<const Real>& mf_mx,
-                         const Array4<const Real>& mf_ux,
                          const Array4<const Real>& mf_vx,
                          const Array4<const Real>& mf_my,
                          const Array4<const Real>& mf_uy,
-                         const Array4<const Real>& mf_vy,
                          Array4<Real>& tau13i,
-                         Array4<Real>& tau23i,
-                         Array4<Real>& tau33i)
+                         Array4<Real>& tau23i)
 {
     // NOTE: mu_eff includes factor of 2
 
@@ -53,8 +51,10 @@ ComputeStressConsVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
     // optimized with if statements below instead of creating a new FAB,
     // but this is implementation is cleaner.
     FArrayBox temp;
-    Box gbx = bxcc; // Note: bxcc have been grown in x/y only.
-    gbx.grow(IntVect(0,0,1));
+    Box gbx = bxcc;
+    const int zmin = amrex::min(bxcc.smallEnd(2), tbxxy.smallEnd(2), tbxxz.smallEnd(2) - 1, tbxyz.smallEnd(2) - 1);
+    const int zmax = amrex::max(bxcc.bigEnd(2),   tbxxy.bigEnd(2),   tbxxz.bigEnd(2),       tbxyz.bigEnd(2));
+    gbx.setRange(2, zmin, zmax - zmin + 1);
     temp.resize(gbx,1, The_Async_Arena());
     Array4<Real> rhoAlpha = temp.array();
 
@@ -85,7 +85,6 @@ ComputeStressConsVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
 
         Real mu_tot     = rhoAlpha(i,j,k);
 
-        if (tau33i) tau33i(i,j,k) = -mu_tot * tau33(i,j,k);
 
         tau11(i,j,k) = -mu_tot / mfy * ( tau11(i,j,k) - OneThird*er_arr(i,j,k) );
         tau22(i,j,k) = -mu_tot / mfx * ( tau22(i,j,k) - OneThird*er_arr(i,j,k) );
@@ -97,8 +96,10 @@ ComputeStressConsVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
     ParallelFor(tbxxy,tbxxz,tbxyz,
     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
     {
-        Real mfx = myhalf * (mf_ux(i,j,0) + mf_ux(i,j-1,0));
-        Real mfy = myhalf * (mf_vy(i,j,0) + mf_vy(i-1,j,0));
+        // Edge map factors as in the strain kernels: m_x from the v-points and m_y from the
+        // u-points on either side of the edge
+        Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
+        Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
 
         Real mu_tot = fourth*( rhoAlpha(i-1, j  , k) + rhoAlpha(i, j  , k)
                            + rhoAlpha(i-1, j-1, k) + rhoAlpha(i, j-1, k) );
@@ -152,11 +153,12 @@ ComputeStressConsVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
  * @param[in,out] tau31 31 strain -> stress
  * @param[in,out] tau32 32 strain -> stress
  * @param[in]  er_arr expansion rate
- * @param[in]  z_nd nodal array of physical z heights
- * @param[in]  dxInv inverse cell size array
+ * @param[in]  mf_mx x map factor at cell centers
+ * @param[in]  mf_vx x map factor at y-faces
+ * @param[in]  mf_my y map factor at cell centers
+ * @param[in]  mf_uy y map factor at x-faces
  * @param[in,out] tau13i contribution to stress from du/dz
  * @param[in,out] tau23i contribution to stress from dv/dz
- * @param[in,out] tau33i contribution to stress from dw/dz
  */
 void
 ComputeStressVarVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
@@ -168,14 +170,11 @@ ComputeStressVarVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
                         Array4<Real>& tau23, Array4<Real>& tau32,
                         const Array4<const Real>& er_arr,
                         const Array4<const Real>& mf_mx,
-                        const Array4<const Real>& mf_ux,
                         const Array4<const Real>& mf_vx,
                         const Array4<const Real>& mf_my,
                         const Array4<const Real>& mf_uy,
-                        const Array4<const Real>& mf_vy,
                         Array4<Real>& tau13i,
-                        Array4<Real>& tau23i,
-                        Array4<Real>& tau33i)
+                        Array4<Real>& tau23i)
 {
     // NOTE: mu_eff includes factor of 2
 
@@ -184,8 +183,10 @@ ComputeStressVarVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
     // optimized with if statements below instead of creating a new FAB,
     // but this is implementation is cleaner.
     FArrayBox temp;
-    Box gbx = bxcc; // Note: bxcc have been grown in x/y only.
-    gbx.grow(IntVect(0,0,1));
+    Box gbx = bxcc;
+    const int zmin = amrex::min(bxcc.smallEnd(2), tbxxy.smallEnd(2), tbxxz.smallEnd(2) - 1, tbxyz.smallEnd(2) - 1);
+    const int zmax = amrex::max(bxcc.bigEnd(2),   tbxxy.bigEnd(2),   tbxxz.bigEnd(2),       tbxyz.bigEnd(2));
+    gbx.setRange(2, zmin, zmax - zmin + 1);
     temp.resize(gbx,1, The_Async_Arena());
     Array4<Real> rhoAlpha = temp.array();
 
@@ -218,7 +219,6 @@ ComputeStressVarVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
         Real mu_22 = mu_11;
         Real mu_33 = rhoAlpha(i,j,k) + two * mu_turb(i, j, k, EddyDiff::Mom_v);
 
-        if (tau33i) tau33i(i,j,k) = -mu_33 * tau33(i,j,k);
 
         tau11(i,j,k) = -mu_11 / mfy * ( tau11(i,j,k) - OneThird*er_arr(i,j,k) );
         tau22(i,j,k) = -mu_22 / mfx * ( tau22(i,j,k) - OneThird*er_arr(i,j,k) );
@@ -230,8 +230,10 @@ ComputeStressVarVisc_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Real mu_eff,
     ParallelFor(tbxxy,tbxxz,tbxyz,
     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
     {
-        Real mfx = myhalf * (mf_ux(i,j,0) + mf_ux(i,j-1,0));
-        Real mfy = myhalf * (mf_vy(i,j,0) + mf_vy(i-1,j,0));
+        // Edge map factors as in the strain kernels: m_x from the v-points and m_y from the
+        // u-points on either side of the edge
+        Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
+        Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
 
         Real mu_bar = fourth*( mu_turb(i-1, j  , k, EddyDiff::Mom_h) + mu_turb(i, j  , k, EddyDiff::Mom_h)
                            + mu_turb(i-1, j-1, k, EddyDiff::Mom_h) + mu_turb(i, j-1, k, EddyDiff::Mom_h) );

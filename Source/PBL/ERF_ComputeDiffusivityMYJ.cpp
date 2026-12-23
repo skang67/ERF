@@ -5,27 +5,51 @@
 #include "ERF_TurbStruct.H"
 #include "ERF_PBLModels.H"
 
-#include <math.h>
+#include <cmath>
 
 using namespace amrex;
 
+/**
+ * Compute turbulent diffusivities using the Mellor-Yamada-Janjic (MYJ) closure model.
+ *
+ * @param[in] dt Time step.
+ * @param[in] xvel X-velocity MultiFab.
+ * @param[in] yvel Y-velocity MultiFab.
+ * @param[in,out] cons_in Conservative variables.
+ * @param[out] eddyViscosity Turbulent diffusivity MultiFab.
+ * @param[in] geom Grid geometry.
+ * @param[in] turbChoice Turbulence choice parameters.
+ * @param[in] SurfLayer Pointer to surface layer data.
+ * @param[in] use_terrain_fitted_coords Whether to use terrain-fitted coordinates.
+ * @param[in] use_moisture Whether moisture variables are used.
+ * @param[in] level Level index.
+ * @param[in] bc_ptr Boundary condition pointers.
+ * @param[in] vert_only Flag for vertical-only computation.
+ * @param[in] z_phys_nd Node-centered physical height field.
+ * @param[in] z_sfc_nd  Nodal heights of the bottom of the domain
+ * @param[in] z_phys_cc Cell-centered physical height field.
+ * @param[in] moisture_indices Indices for moisture components.
+ */
 void
-ComputeDiffusivityMYJ (Real dt,
+ComputeDiffusivityMYJ (double dt,
                        const MultiFab& xvel,
                        const MultiFab& yvel,
                        MultiFab& cons_in,
                        MultiFab& eddyViscosity,
                        const Geometry& geom,
-                       const TurbChoice& /*turbChoice*/,
-                       std::unique_ptr<SurfaceLayer>& /*SurfLayer*/,
+                       const TurbChoice& turbChoice,
+                       std::unique_ptr<SurfaceLayer>& SurfLayer,
                        bool use_terrain_fitted_coords,
-                       bool /*use_moisture*/,
-                       int /*level*/,
+                       bool use_moisture,
+                       int level,
                        const BCRec* bc_ptr,
                        bool /*vert_only*/,
                        const std::unique_ptr<MultiFab>& z_phys_nd,
+                       const std::unique_ptr<MultiFab>& z_sfc_nd,
+                       const std::unique_ptr<MultiFab>& z_phys_cc,
                        const MoistureComponentIndices& moisture_indices)
 {
+    const StratType pbl_strat = turbChoice.pbl_strat_type;
     // Dirichlet flags to switch derivative stencil
     bool c_ext_dir_on_zlo = ( (bc_ptr[BCVars::cons_bc].lo(2) == ERFBCType::ext_dir) );
     bool c_ext_dir_on_zhi = ( (bc_ptr[BCVars::cons_bc].hi(2) == ERFBCType::ext_dir) );
@@ -54,13 +78,13 @@ ComputeDiffusivityMYJ (Real dt,
     Real BETA    = one/Real(273.);
     Real EL0MAX  = Real(1000.);
     Real EL0MIN  = one;
-    Real ELFC    = Real(0.23)*myhalf;
+    Real ELFC    = Real(0.23);
 
-    Real A1  =  Real(0.659888514560862645);
-    Real A2x =  Real(0.6574209922667784586);
+    Real A1  = Real( 0.659888514560862645);
+    Real A2x = Real( 0.6574209922667784586);
     Real B1  = Real(11.87799326209552761);
-    Real B2  =  Real(7.226971804046074028);
-    Real C1  =  Real(0.000830955950095854396);
+    Real B2  = Real( 7.226971804046074028);
+    Real C1  = Real( 0.000830955950095854396);
 
     Real BTG    = BETA*G;
     Real RB1    = one/B1;
@@ -127,9 +151,9 @@ ComputeDiffusivityMYJ (Real dt,
 
         // Allocate space for integrals
         const Box xybx = PerpendicularBox<ZDir>(bx, IntVect{0,0,0});
-        FArrayBox qturb(bx,1);
-        FArrayBox qintegral(xybx,2);
-        IArrayBox pbl_k(xybx,1);
+        FArrayBox qturb(bx,1,The_Async_Arena());
+        FArrayBox qintegral(xybx,2,The_Async_Arena());
+        IArrayBox pbl_k(xybx,1,The_Async_Arena());
         qintegral.setVal<RunOn::Device>(0);
         pbl_k.setVal<RunOn::Device>(khi);
         const Array4<Real> qint  = qintegral.array();
@@ -138,13 +162,25 @@ ComputeDiffusivityMYJ (Real dt,
 
         // Terrain and gradient calcs
         const Array4<Real const> &z_nd_arr = z_phys_nd->array(mfi);
+        const Array4<Real const> &z_sfc_arr = z_sfc_nd->const_array(mfi);
+        const PBLDerivativeDzInv_T pbl_derivative_dz_inv{z_phys_cc->const_array(mfi)};
         const auto& dxInv = geom.InvCellSizeArray();
         int izmin = geom.Domain().smallEnd(2);
         int izmax = geom.Domain().bigEnd(2);
 
-        // Ustar for BC
-        //MultiFab* ustar = SurfLayer->get_u_star(level);
-        //const Array4<Real const>& ustar_arr = ustar->array(mfi);
+        // Surface-layer scales, used to rebuild the gradients in the first cell
+        // above the surface (ERF #4037). MYJ can run without a SurfaceLayer, so
+        // these stay empty when there is none and the resolved stencil is kept.
+        const bool surface_layer_on_zlo = (SurfLayer != nullptr);
+        const auto u_star_arr = (surface_layer_on_zlo) ?
+                                SurfLayer->get_u_star(level)->const_array(mfi) : Array4<const Real>{};
+        const similarity_funs l_sfuns = (surface_layer_on_zlo) ? SurfLayer->similarity_functions() : similarity_funs{};
+        const auto t_star_arr = (surface_layer_on_zlo) ?
+                                SurfLayer->get_t_star(level)->const_array(mfi) : Array4<const Real>{};
+        const auto q_star_arr = (surface_layer_on_zlo && use_moisture) ?
+                                SurfLayer->get_q_star(level)->const_array(mfi) : Array4<const Real>{};
+        const auto l_obuk_arr = (surface_layer_on_zlo) ?
+                                SurfLayer->get_olen(level)->const_array(mfi) : Array4<const Real>{};
 
         // Vertical integrals to compute l0
         if (use_terrain_fitted_coords) {
@@ -163,7 +199,7 @@ ComputeDiffusivityMYJ (Real dt,
                 // Perform integral over PBL height
                 for (int k(klo); k<=k_arr(i,j,0); ++k) {
                     const Real dz   = Compute_h_zeta_AtCellCenter(i,j,k,dxInv,z_nd_arr);
-                    const Real Zval = Compute_Zrel_AtCellCenter(i,j,k,z_nd_arr);
+                    const Real Zval = Compute_Zrel_AtCellCenter(i,j,k,z_sfc_arr,z_nd_arr);
                     Gpu::Atomic::Add(&qint(i,j,0,0), Zval*qvel(i,j,k)*dz);
                     Gpu::Atomic::Add(&qint(i,j,0,1),      qvel(i,j,k)*dz);
                 }
@@ -184,7 +220,7 @@ ComputeDiffusivityMYJ (Real dt,
                 // Perform integral over PBL height
                 for (int k(klo); k<=k_arr(i,j,0); ++k) {
                     // Not multiplying by dz: it's constant and would fall out when we divide qint0/qint1 anyway
-                    const Real Zval = gdata.ProbLo(2) + (k + myhalf)*gdata.CellSize(2);
+                    const Real Zval = (k + myhalf)*gdata.CellSize(2);
                     Gpu::Atomic::Add(&qint(i,j,0,0), Zval*qvel(i,j,k));
                     Gpu::Atomic::Add(&qint(i,j,0,1),      qvel(i,j,k));
                 }
@@ -206,12 +242,35 @@ ComputeDiffusivityMYJ (Real dt,
                 const Real met_h_zeta = use_terrain_fitted_coords ? Compute_h_zeta_AtCellCenter(i,j,k,dxInv,z_nd_arr) : one;
                 Real dthetavdz, dudz, dvdz;
                 ComputeVerticalDerivativesPBL(i, j, k,
-                                              uvel, vvel, cell_data, izmin, izmax, dxInv[2]/met_h_zeta,
+                                              uvel, vvel, cell_data, izmin, izmax, pbl_derivative_dz_inv(i,j,k),
                                               c_ext_dir_on_zlo, c_ext_dir_on_zhi,
                                               u_ext_dir_on_zlo, u_ext_dir_on_zhi,
                                               v_ext_dir_on_zlo, v_ext_dir_on_zhi,
                                               dthetavdz, dudz, dvdz,
-                                              moisture_indices);
+                                              moisture_indices, pbl_strat);
+
+                // Replace the resolved gradients in the first cell with the MOST
+                // profile gradients; see ApplySurfaceLayerGradientsPBL (ERF #4037)
+                if (surface_layer_on_zlo && k == izmin) {
+                    const Real zval   = use_terrain_fitted_coords ?
+                                        Compute_Zrel_AtCellCenter(i,j,k,z_sfc_arr,z_nd_arr) :
+                                        (k + myhalf)*gdata.CellSize(2);
+                    const Real rho    = cell_data(i,j,k,Rho_comp);
+                    const Real theta  = cell_data(i,j,k,RhoTheta_comp) / rho;
+                    const Real qv     = (moisture_indices.qv >= 0) ?
+                                        cell_data(i,j,k,moisture_indices.qv) / rho : zero;
+                    const Real l_min  = Real(1.0e-10); // same floor on |L| as MRF and YSU
+                    const Real l_obuk = std::copysign(std::max(std::fabs(l_obuk_arr(i,j,0)),l_min),l_obuk_arr(i,j,0));
+                    PBLSurfaceLayerGradient sl;
+                    sl.u_star  = u_star_arr(i,j,0);
+                    sl.tstar_v = ComputeVirtualTStarPBL(t_star_arr(i,j,0),
+                                                        (q_star_arr) ? q_star_arr(i,j,0) : zero,
+                                                        theta, qv, use_moisture);
+                    sl.zval    = zval;
+                    sl.zeta    = zval / l_obuk;
+                    sl.sfuns   = l_sfuns;
+                    ApplySurfaceLayerGradientsPBL(sl, dthetavdz, dudz, dvdz);
+                }
 
                 // Calculate dimensional production terms
                 Real GML = std::max(dudz*dudz + dvdz*dvdz, EPSGM);
@@ -245,8 +304,8 @@ ComputeDiffusivityMYJ (Real dt,
                 if (k>kpbl) {
                     L = std::min((met_h_zeta/dxInv[2])*ELFC, ELM);
                 } else {
-                    const Real zval = use_terrain_fitted_coords ? Compute_Zrel_AtCellCenter(i,j,k,z_nd_arr)
-                                                                : gdata.ProbLo(2) + (k + myhalf)*gdata.CellSize(2);
+                    const Real zval = use_terrain_fitted_coords ? Compute_Zrel_AtCellCenter(i,j,k,z_sfc_arr,z_nd_arr)
+                                                                : (k + myhalf)*gdata.CellSize(2);
                     L = std::min(l0*d_kappa*zval / (d_kappa*zval + l0), ELM);
                 }
 
@@ -285,8 +344,8 @@ ComputeDiffusivityMYJ (Real dt,
 
                     Real RHSP1=(ARHS*ELOQ51+BRHS*ELOQ31+CRHS*ELOQ11)*RDEN1*RDEN1;
 
-                    Real DTTURBL=dt;
-                    Real ELOQ12=std::max(ELOQ11+(DLOQ1-ELOQ11)*exp(RHSP1*DTTURBL),EPS1);
+                    Real DTTURBL = static_cast<Real>(dt);
+                    Real ELOQ12 = amrex::max(ELOQ11+(DLOQ1-ELOQ11)*std::exp(RHSP1*DTTURBL),EPS1);
 
                     Real ELOQ22=ELOQ12*ELOQ12;
                     Real ELOQ32=ELOQ22*ELOQ12;
@@ -298,7 +357,7 @@ ComputeDiffusivityMYJ (Real dt,
                     Real RHSP2= (ARHS*ELOQ52+BRHS*ELOQ32+CRHS*ELOQ12)*RDEN2*RDEN2;
                     Real RHST2=RHS2/RHSP2;
 
-                    Real ELOQ13=std::max(ELOQ12-RHST2+(RHST2+DLOQ1-ELOQ12)*exp(RHSP2*DTTURBL),EPS1);
+                    Real ELOQ13 = amrex::max(ELOQ12-RHST2+(RHST2+DLOQ1-ELOQ12)*std::exp(RHSP2*DTTURBL),EPS1);
 
                     Real ELOQN=ELOQ13;
                     if (ELOQN>EPS1) {
@@ -309,14 +368,17 @@ ComputeDiffusivityMYJ (Real dt,
                         qvel(i,j,k) = EPSQ1;
                     }
                 }
-                /*
-                // Boundary condition
-                if (k==klo) {
-                    Real q2 = std::pow(B1,(two/three))*ustar_arr(i,j,k)*ustar_arr(i,j,k);
-                    Real q  = std::max(std::sqrt(q2),EPSQ1);
-                    qvel(i,j,k) = myhalf * (q + qvel(i,j,k));
-                }
-                */
+
+                // NOTE: MYJ in WRF places the TKE at the w-faces and not the CC.
+                //       Therefore, WRF sets the bottom face in accordance with
+                //       the surface layer friction velocity (below). We do not
+                //       do that since TKE lives at CC here.
+                //if (k==klo) {
+                //    Real q2 = std::pow(B1,(two/three))*ustar_arr(i,j,k)*ustar_arr(i,j,k);
+                //    Real q  = std::max(std::sqrt(q2),EPSQ1);
+                //    qvel(i,j,k) = myhalf * (q + qvel(i,j,k));
+                //}
+
                 cell_data(i,j,k,RhoKE_comp) = myhalf*cell_data(i,j,k,Rho_comp)*qvel(i,j,k)*qvel(i,j,k);
 
                 // L^n/Q^n
@@ -334,7 +396,7 @@ ComputeDiffusivityMYJ (Real dt,
                 // COEFFICIENTS FOR THE SH DETERMINANT
                 Real BESH=BSHM*GML+BSHH*GHL;
 
-                // one/DENOMINATOR
+                // 1/DENOMINATOR
                 Real RDEN=one/(ADEN*ELOQ4+BDEN*ELOQ2+CDEN);
 
                 // SM, SH, SQ

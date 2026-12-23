@@ -1,3 +1,6 @@
+/**
+ * \file ERF_PoissonSolve_tb.cpp
+ */
 #include "ERF.H"
 #include "ERF_Utils.H"
 #include "ERF_SolverUtils.H"
@@ -6,6 +9,12 @@
 
 using namespace amrex;
 
+/**
+ * Test whether any projection boundary condition is Dirichlet.
+ *
+ * @param bcs Boundary condition types for each coordinate direction
+ * @return True if at least one direction uses a Dirichlet condition
+ */
 bool
 projection_has_dirichlet (Array<LinOpBCType,AMREX_SPACEDIM> bcs)
 {
@@ -18,11 +27,21 @@ projection_has_dirichlet (Array<LinOpBCType,AMREX_SPACEDIM> bcs)
 /**
  * Project the single-level velocity field to enforce incompressibility with a
  * thin body
+ *
+ * @param lev Level index for the thin-body projection
+ * @param dt Time step used in the projection update
+ * @param vars State MultiFabs containing the velocity fields to project
  */
-void ERF::project_velocity_tb (int lev, Real l_dt, Vector<MultiFab>& vmf)
+void ERF::project_velocity_tb (int lev, double l_dt_d, Vector<MultiFab>& vmf)
 {
     BL_PROFILE("ERF::project_velocity_tb()");
+    Real l_dt = static_cast<Real>(l_dt_d);
     AMREX_ALWAYS_ASSERT(solverChoice.mesh_type == MeshType::ConstantDz);
+    // computeDivergence and MLPoisson have no map factors: the divergence they remove and the
+    // gradient they correct with are those of the computational mesh
+    if (has_nonunit_mapfac(lev)) {
+        amrex::Abort("The thin-body projection does not support map factors other than one");
+    }
 
     // Make sure the solver only sees the levels over which we are solving
     Vector<BoxArray>            ba_tmp;   ba_tmp.push_back(vmf[Vars::cons].boxArray());
@@ -89,7 +108,7 @@ void ERF::project_velocity_tb (int lev, Real l_dt, Vector<MultiFab>& vmf)
     u[0] = &(vmf[Vars::xvel]);
     u[1] = &(vmf[Vars::yvel]);
     u[2] = &(vmf[Vars::zvel]);
-    computeDivergence(rhs[0], u, geom[0]);
+    computeDivergence(rhs[0], u, geom_tmp[0]);
     Print() << "Max norm of divergence before solve at level 0 : " << rhs[0].norm0() << std::endl;
 #endif
 
@@ -98,7 +117,7 @@ void ERF::project_velocity_tb (int lev, Real l_dt, Vector<MultiFab>& vmf)
         // Calculate u + dt*deltaf
         for (int idim = 0; idim < 3; ++idim) {
             MultiFab::Copy(u_plus_dtdf[0][idim], deltaf[0][idim], 0, 0, 1, 0);
-            u_plus_dtdf[0][0].mult(-l_dt,0,1,0);
+            u_plus_dtdf[0][idim].mult(-l_dt,0,1,0);
         }
         MultiFab::Add(u_plus_dtdf[0][0], vmf[Vars::xvel], 0, 0, 1, 0);
         MultiFab::Add(u_plus_dtdf[0][1], vmf[Vars::yvel], 0, 0, 1, 0);
@@ -162,15 +181,15 @@ void ERF::project_velocity_tb (int lev, Real l_dt, Vector<MultiFab>& vmf)
         // Calculate new intermediate body force with updated gradp
         if (thin_xforce[lev]) {
             MultiFab::Copy(   deltaf[0][0], fluxes[0][0], 0, 0, 1, 0);
-            ApplyInvertedMask(deltaf[0][0], *xflux_imask[0]);
+            ApplyInvertedMask(deltaf[0][0], *xflux_imask[lev]);
         }
         if (thin_yforce[lev]) {
             MultiFab::Copy(   deltaf[0][1], fluxes[0][1], 0, 0, 1, 0);
-            ApplyInvertedMask(deltaf[0][1], *yflux_imask[0]);
+            ApplyInvertedMask(deltaf[0][1], *yflux_imask[lev]);
         }
         if (thin_zforce[lev]) {
             MultiFab::Copy(   deltaf[0][2], fluxes[0][2], 0, 0, 1, 0);
-            ApplyInvertedMask(deltaf[0][2], *zflux_imask[0]);
+            ApplyInvertedMask(deltaf[0][2], *zflux_imask[lev]);
         }
 
         // DEBUG
@@ -189,8 +208,15 @@ void ERF::project_velocity_tb (int lev, Real l_dt, Vector<MultiFab>& vmf)
         //            });
         //        }
 
-        // Update pressure variable with phi -- note that phi is change in pressure, not the full pressure
-        MultiFab::Saxpy(pp_inc[lev], one, phi[0],0,0,1,0);
+        // Update pressure variable with phi -- note that phi is dt times the change in pressure,
+        // not the full pressure, so divide by dt as project_momenta does
+        MultiFab::Saxpy(pp_inc[lev], one/l_dt, phi[0],0,0,1,0);
+
+        // Add this pass's change to gradp -- note that fluxes is dt * change in Gp.  Every pass
+        // adds its own increment to pp_inc and to the velocity, so gradp takes every pass too
+        MultiFab::Saxpy(gradp[lev][GpVars::gpx],-one/l_dt,fluxes[0][0],0,0,1,0);
+        MultiFab::Saxpy(gradp[lev][GpVars::gpy],-one/l_dt,fluxes[0][1],0,0,1,0);
+        MultiFab::Saxpy(gradp[lev][GpVars::gpz],-one/l_dt,fluxes[0][2],0,0,1,0);
 
         // Subtract grad(phi) from the velocity components
         Real beta = one;
@@ -198,23 +224,17 @@ void ERF::project_velocity_tb (int lev, Real l_dt, Vector<MultiFab>& vmf)
         MultiFab::Saxpy(vmf[Vars::yvel], beta, fluxes[0][1], 0, 0, 1, 0);
         MultiFab::Saxpy(vmf[Vars::zvel], beta, fluxes[0][2], 0, 0, 1, 0);
         if (thin_xforce[lev]) {
-            ApplyMask(vmf[Vars::xvel], *xflux_imask[0]);
+            ApplyMask(vmf[Vars::xvel], *xflux_imask[lev]);
         }
         if (thin_yforce[lev]) {
-            ApplyMask(vmf[Vars::yvel], *yflux_imask[0]);
+            ApplyMask(vmf[Vars::yvel], *yflux_imask[lev]);
         }
         if (thin_zforce[lev]) {
-            ApplyMask(vmf[Vars::zvel], *zflux_imask[0]);
+            ApplyMask(vmf[Vars::zvel], *zflux_imask[lev]);
         }
     } // itp: pressure-force iterations
 
-    // ****************************************************************************
-    // Define gradp from fluxes -- note that fluxes is dt * change in Gp
-    // ****************************************************************************
-    MultiFab::Saxpy(gradp[lev][GpVars::gpx],-one/l_dt,fluxes[0][0],0,0,1,0);
-    MultiFab::Saxpy(gradp[lev][GpVars::gpy],-one/l_dt,fluxes[0][1],0,0,1,0);
-    MultiFab::Saxpy(gradp[lev][GpVars::gpz],-one/l_dt,fluxes[0][2],0,0,1,0);
-
+    // gradp now holds the change from every corrector pass
     gradp[lev][GpVars::gpx].FillBoundary(geom_tmp[0].periodicity());
     gradp[lev][GpVars::gpy].FillBoundary(geom_tmp[0].periodicity());
     gradp[lev][GpVars::gpz].FillBoundary(geom_tmp[0].periodicity());

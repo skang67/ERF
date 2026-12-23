@@ -1,0 +1,243 @@
+#ifndef ERF_SURFACE_MOISTURE_H_
+#define ERF_SURFACE_MOISTURE_H_
+
+#include <AMReX_Math.H>
+#include <AMReX_Algorithm.H>
+
+#include <ERF_MOSTUtils.H>
+
+#include <cmath>
+
+/**
+ * Pieces of the surface layer's land surface mixing ratio when the two-stream balance
+ * supplies the surface's moisture (erf.radiation.seb_surface_layer_uses_moisture): the
+ * surface evaporates at beta times the potential rate, and its mixing ratio is
+ * beta * q_sat + (1 - beta) * q_air. Without a soil type, beta is the soil-water factor.
+ * With one, the surface mixing ratio comes from two source fluxes instead
+ * (two_source_surface_mixing_ratio): bare soil evaporates from its pore air (RH q_sat)
+ * through its resistance, and with a vegetation type a canopy transpires from q_sat
+ * through its own, each in series with the aerodynamic resistance.
+ */
+namespace erf_surface_moisture {
+
+/**
+ * Components of the per-column field the balance hands the surface layer
+ * (ForceRestoreLand::seb_surface_moisture): the soil-water factor beta in [0, 1]; with a
+ * soil type, the bare-soil resistance [s/m] and the relative humidity of the bare soil's
+ * pore air; with a vegetation type as well, the vegetated fraction and the canopy
+ * resistance without its vapor-deficit factor [s/m], and the canopy's vapor-deficit
+ * parameter HS [1/(kg/kg)], which canopy_resistance applies with the air's mixing ratio;
+ * and the roughness length of the vegetation [m] (Noah-MP's Z0MVT of the land-use category),
+ * which the snow's masking by the canopy takes (erf.radiation.seb_snow_canopy_masking,
+ * ERF_ForceRestoreSnow.H). Absent pieces are a fraction of 0, a roughness length of 0,
+ * resistances of no_flux_resistance (1e6 s/m), a relative humidity of 1 and an HS of 0.
+ * With erf.radiation.seb_soil_type_from_file and seb_vegetation_type_from_file the
+ * parameters differ from column to column.
+ */
+enum Component : int {
+    SoilFactor = 0,
+    VegetationFraction,
+    CanopyResistanceWithoutVPD,
+    SoilResistance,
+    GroundRelativeHumidity,
+    VaporDeficitParameter,
+    VegetationRoughness,
+    NumComponents
+};
+
+/**
+ * Surface mixing ratio of a surface with moisture availability beta: the saturation
+ * mixing ratio at the surface temperature where beta = 1, the air's own where beta = 0
+ * (no moisture flux), linear in between. A surface-layer moisture flux proportional to
+ * (q_surface - q_air) is then beta times the potential one.
+ *
+ * @param[in] beta  moisture availability, clamped to [0, 1]
+ * @param[in] q_sat saturation mixing ratio at the surface temperature and pressure [kg/kg]
+ * @param[in] q_air mixing ratio of the air at the surface layer's reference height [kg/kg]
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+surface_mixing_ratio (const amrex::Real beta,
+                      const amrex::Real q_sat,
+                      const amrex::Real q_air)
+{
+    const amrex::Real b = amrex::max(amrex::Real(0.0), amrex::min(amrex::Real(1.0), beta));
+    return b * q_sat + (amrex::Real(1.0) - b) * q_air;
+}
+
+/**
+ * The vapor-deficit factor of the Jarvis canopy resistance,
+ * 1 / (1 + HS * max(0, q_sat - q_air)), floored at 0.01 as in Noah-MP
+ * (ResistanceCanopyStomataJarvisMod).
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+vapor_deficit_factor (const amrex::Real hs,
+                       const amrex::Real q_sat,
+                       const amrex::Real q_air)
+{
+    const amrex::Real deficit = amrex::max(amrex::Real(0.0), q_sat - q_air);
+    return amrex::max(amrex::Real(0.01), amrex::Real(1.0) / (amrex::Real(1.0) + hs * deficit));
+}
+
+/**
+ * The largest resistance [s/m]: a canopy or soil at this resistance does not transpire or
+ * evaporate. Noah-MP has no such cap; it keeps the resistances finite.
+ */
+inline constexpr amrex::Real no_flux_resistance = amrex::Real(1.0e6);
+
+/**
+ * The canopy resistance the surface layer uses [s/m]: the balance's resistance without the
+ * vapor-deficit factor (TwoStream's seb_canopy_resistance_without_vpd) divided by that
+ * factor, capped at no_flux_resistance after the divide (the factor alone can raise it
+ * 100-fold).
+ *
+ * @param[in] r_c_without_vpd canopy resistance without the vapor-deficit factor [s/m]
+ * @param[in] hs              the canopy's vapor-deficit parameter [1/(kg/kg)]
+ * @param[in] q_sat           saturation mixing ratio at the surface temperature [kg/kg]
+ * @param[in] q_air           mixing ratio of the air at the reference height [kg/kg]
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+canopy_resistance (const amrex::Real r_c_without_vpd,
+                   const amrex::Real hs,
+                   const amrex::Real q_sat,
+                   const amrex::Real q_air)
+{
+    // A local copy: amrex::min takes references, which CUDA cannot bind to
+    // a namespace constexpr in device code
+    const amrex::Real r_max = no_flux_resistance;
+    return amrex::min(r_max, r_c_without_vpd / vapor_deficit_factor(hs, q_sat, q_air));
+}
+
+/**
+ * Aerodynamic resistance to the moisture flux between the surface and the reference
+ * height [s/m]: max(ln(z_ref / z0) - psi_h, 1) / (kappa u*).
+ *
+ * This is the limited CmPsih of the surface layer's surface_temp kernel
+ * (ERF_MOSTStress.H), which uses z0 for heat and moisture too. Its q* is
+ * kappa (q_air - q_surf) / CmPsih, so the flux is u* q* = (q_air - q_surf) / r_a.
+ * u* is floored at 1e-3 m/s.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+aerodynamic_resistance (const amrex::Real z_ref,
+                        const amrex::Real z0,
+                        const amrex::Real psi_h,
+                        const amrex::Real kappa,
+                        const amrex::Real u_star)
+{
+    const amrex::Real cm_psi_h = amrex::max(std::log(z_ref / z0) - psi_h, amrex::Real(1.0));
+    return cm_psi_h / (kappa * amrex::max(u_star, amrex::Real(1.0e-3)));
+}
+
+/**
+ * The aerodynamic resistance [s/m] the surface layer's moisture flux sees over a land
+ * column whose skin temperature the two-stream balance gives it.
+ *
+ * Skin coupling needs a prescribed surface temperature, so that flux comes from the surface_temp
+ * kernel. Its stability function is Jimenez's psi_h2 at z_ref / L (calc_psi_h2), not
+ * Businger-Dyer's psi_h, and it is limited as in aerodynamic_resistance.
+ *
+ * The resistance uses the last u* and Obukhov length L. Before the first flux, u* is
+ * @p unset or non-finite, and a neutral first guess is used:
+ * u* = kappa max(U, U_min) / max(ln(z_ref / z0), 1), with psi_h2 = 0.
+ * An unset, non-finite or zero L also gives psi_h2 = 0.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+surface_layer_aerodynamic_resistance (const similarity_funs& sfuns,
+                                      const amrex::Real z_ref,
+                                      const amrex::Real z0,
+                                      const amrex::Real u_star,
+                                      const amrex::Real olen,
+                                      const amrex::Real wind,
+                                      const amrex::Real wind_min,
+                                      const amrex::Real kappa,
+                                      const amrex::Real unset)
+{
+    amrex::Real ustar = u_star;
+    amrex::Real psi_h = amrex::Real(0.0);
+    if (ustar == unset || !amrex::Math::isfinite(ustar)) {
+        ustar = kappa * amrex::max(wind, wind_min) /
+                amrex::max(std::log(z_ref / z0), amrex::Real(1.0));
+    } else if (olen != unset && amrex::Math::isfinite(olen) && olen != amrex::Real(0.0)) {
+        psi_h = sfuns.calc_psi_h2(z_ref / olen);
+    }
+    return aerodynamic_resistance(z_ref, z0, psi_h, kappa, ustar);
+}
+
+/**
+ * Surface mixing ratio [kg/kg] of a surface whose vegetated fraction f_veg transpires
+ * through a canopy resistance r_c from q_sat, and whose bare fraction evaporates through
+ * a soil resistance r_soil from its pore air, rh_ground * q_sat (Noah-MP's bare ground),
+ * each in series with the aerodynamic resistance r_a:
+ *
+ *   q_surf = q_air + r_a [ f_veg (q_sat - q_air) / (r_a + r_c)
+ *                          + (1 - f_veg) (rh_ground q_sat - q_air) / (r_a + r_soil) ],
+ *
+ * so that the surface layer's flux (q_surf - q_air) / r_a is the sum of the two. With
+ * rh_ground = 1 it is beta q_sat + (1 - beta) q_air with
+ * beta = f_veg r_a/(r_a + r_c) + (1 - f_veg) r_a/(r_a + r_soil). Over dry soil q_surf can
+ * fall below q_air: the soil then takes up water vapor, as in Noah-MP.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+two_source_surface_mixing_ratio (const amrex::Real r_a,
+                                 const amrex::Real r_c,
+                                 const amrex::Real r_soil,
+                                 const amrex::Real f_veg,
+                                 const amrex::Real q_sat,
+                                 const amrex::Real rh_ground,
+                                 const amrex::Real q_air)
+{
+    const amrex::Real f = amrex::max(amrex::Real(0.0), amrex::min(amrex::Real(1.0), f_veg));
+    const amrex::Real rh = amrex::max(amrex::Real(0.0), amrex::min(amrex::Real(1.0), rh_ground));
+    return q_air + r_a * (f * (q_sat - q_air) / (r_a + r_c) +
+                          (amrex::Real(1.0) - f) * (rh * q_sat - q_air) / (r_a + r_soil));
+}
+
+/**
+ * The bare-soil share of the two-source flux of two_source_surface_mixing_ratio:
+ *
+ *   E_g / E = g / (g + c),  g = (1 - f_veg) (rh_ground q_sat - q_air) / (r_a + r_soil),
+ *                           c = f_veg (q_sat - q_air) / (r_a + r_c),
+ *
+ * 1 without a canopy (f_veg = 0). The force-restore surface water takes C1 on this part of
+ * the latent heat only (Noilhan and Planton 1989, Eq. 11). s E = g / (g + c) E is the
+ * bare-soil flux, bounded as the total E (proportional to g + c) goes to zero; where the two
+ * parts cancel (the soil takes up the vapor the canopy gives off) the ratio itself is
+ * regularized continuously,
+ *
+ *   s = g (g + c) / ((g + c)^2 + eps^2),  eps = 1e-3 (|g| + |c|),
+ *
+ * which differs from g / (g + c) by a relative 1e-6 where |g + c| >= |g| + |c| / 1000 and is 0
+ * where g + c = 0, and where neither part carries a flux. s is negative when the soil takes up
+ * vapor while the canopy transpires, and above 1 when it takes up more than the net dew.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real
+two_source_ground_share (const amrex::Real r_a,
+                         const amrex::Real r_c,
+                         const amrex::Real r_soil,
+                         const amrex::Real f_veg,
+                         const amrex::Real q_sat,
+                         const amrex::Real rh_ground,
+                         const amrex::Real q_air)
+{
+    const amrex::Real f = amrex::max(amrex::Real(0.0), amrex::min(amrex::Real(1.0), f_veg));
+    if (!(f > amrex::Real(0.0))) { return amrex::Real(1.0); }
+    const amrex::Real rh = amrex::max(amrex::Real(0.0), amrex::min(amrex::Real(1.0), rh_ground));
+    const amrex::Real g = (amrex::Real(1.0) - f) * (rh * q_sat - q_air) / (r_a + r_soil);
+    const amrex::Real c = f * (q_sat - q_air) / (r_a + r_c);
+    const amrex::Real sum = g + c;
+    const amrex::Real eps = amrex::Real(1.0e-3) * (std::abs(g) + std::abs(c));
+    const amrex::Real den = sum * sum + eps * eps;
+    if (!amrex::Math::isfinite(den) || !(den > amrex::Real(0.0))) { return amrex::Real(0.0); }
+    const amrex::Real s = g * sum / den;
+    return amrex::Math::isfinite(s) ? s : amrex::Real(0.0);
+}
+
+} // namespace erf_surface_moisture
+
+#endif

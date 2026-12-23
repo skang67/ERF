@@ -1,6 +1,7 @@
 #include "ERF_Diffusion.H"
 #include "ERF_EddyViscosity.H"
 #include <ERF_EBStruct.H>
+#include "ERF_NativeScalarDiffusion.H"
 
 using namespace amrex;
 
@@ -19,14 +20,22 @@ using namespace amrex;
  * @param[in]  xflux flux in x-dir
  * @param[in]  yflux flux in y-dir
  * @param[in]  zflux flux in z-dir
+ * @param[in]  cfg_arr EB cell flags
+ * @param[in]  ax_arr area fractions on x-faces
+ * @param[in]  ay_arr area fractions on y-faces
+ * @param[in]  az_arr area fractions on z-faces
+ * @param[in]  detJ Jacobian determinant
+ * @param[in]  barea_arr EB boundary area
+ * @param[in]  bcent_arr EB boundary centroid
+ * @param[in]  dx_arr cell size array
  * @param[in]  cellSizeInv inverse cell size array
  * @param[inout]  hfx_z heat flux in z-dir
  * @param[inout]  qfx1_z heat flux in z-dir
  * @param[out]    qfx2_z heat flux in z-dir
+ * @param[inout]  hfx_EB heat flux through EB faces
  * @param[in]  mu_turb turbulent viscosity
- * @param[in]  diffChoice container of diffusion parameters
- * @param[in]  turbChoice container of turbulence parameters
- * @param[in]  grav_gpu gravity vector
+ * @param[in]  solverChoice container of solver and diffusion parameters
+ * @param[in]  level AMR level
  * @param[in]  bc_ptr container with boundary conditions
  * @param[in]  use_SurfLayer whether we have turned on subgrid diffusion
  */
@@ -46,7 +55,7 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
                         const Array4<const Real>& ay_arr,
                         const Array4<const Real>& az_arr,
                         const Array4<const Real>& detJ,
-                        const Array4<const Real>& barea_arr,
+                        [[maybe_unused]] const Array4<const Real>& barea_arr,
                         [[maybe_unused]] const Array4<const Real>& bcent_arr,
                         const Real* dx_arr,
                         const GpuArray<Real, AMREX_SPACEDIM>& cellSizeInv,
@@ -58,7 +67,8 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
                         const SolverChoice &solverChoice,
                         const int level,
                         const BCRec* bc_ptr,
-                        const bool use_SurfLayer)
+                        const bool use_SurfLayer,
+                        const Vector<std::unique_ptr<SurfaceLayer>>& SurfLayer)
 {
     BL_PROFILE_VAR("DiffusionSrcForState_EB()",DiffusionSrcForState_EB);
 
@@ -68,21 +78,22 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
     const bool l_surface_layer = (ebChoice.eb_boundary_type == EBBoundaryType::SurfaceLayer);
 
     const Real dz_inv = cellSizeInv[2];
-    const Real dx = dx_arr[0], dy = dx_arr[1], dz = dx_arr[2];
+    const Real dx = dx_arr[0];
+    const Real dy = dx_arr[1];
+    const Real dz = dx_arr[2];
     const Real vol = dx * dy * dz;
 
     for (int n(0); n<num_comp; ++n) {
         const int qty_index = start_comp + n;
         const int prim_index = qty_index - 1;
         const int prim_scal_index = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ? PrimScalar_comp : prim_index;
-        const int eff_index = (l_consA && l_turb) ? prim_scal_index : prim_index;
         int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
                        BCVars::RhoScalar_bc_comp : qty_index;
         if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-        const Real alpha_mol = d_alpha_eff[eff_index];
-        const int  eddy_x    = d_eddy_diff_idx[eff_index];
-        const int  eddy_y    = d_eddy_diff_idy[eff_index];
-        const int  eddy_z    = d_eddy_diff_idz[eff_index];
+        const Real alpha_mol = alpha_eff[prim_scal_index];
+        const int  eddy_x    = eddy_diff_idx[prim_scal_index];
+        const int  eddy_y    = eddy_diff_idy[prim_scal_index];
+        const int  eddy_z    = eddy_diff_idz[prim_scal_index];
 
         ParallelFor(xbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
@@ -90,18 +101,20 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
             Real rhoAlpha = rhoFace * alpha_mol;
             if (l_turb) {
                 rhoAlpha += myhalf * ( mu_turb(i  , j, k, eddy_x)
-                                  + mu_turb(i-1, j, k, eddy_x) );
+                                     + mu_turb(i-1, j, k, eddy_x) );
             }
 
-            bool ext_dir_on_xlo = ( (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind && u(dom_lo.x,j,k) >= zero) );
-            ext_dir_on_xlo &= (i == dom_lo.x);
+            // The face index comes first: a box away from a domain face holds no
+            // velocity there.
+            bool ext_dir_on_xlo = ( (i == dom_lo.x) &&
+                                   ( (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir)      ||
+                                     (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
+                                     (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind && u(dom_lo.x,j,k) >= zero) ) );
 
-            bool ext_dir_on_xhi = ( (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind && u(dom_hi.x+1,j,k) <= zero) );
-            ext_dir_on_xhi &= (i == dom_hi.x+1);
+            bool ext_dir_on_xhi = ( (i == dom_hi.x+1) &&
+                                   ( (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir)      ||
+                                     (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
+                                     (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind && u(dom_hi.x+1,j,k) <= zero) ) );
 
             if (ext_dir_on_xlo) {
                 xflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i-1, j, k, prim_index)
@@ -132,18 +145,18 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
             Real rhoAlpha = rhoFace * alpha_mol;
             if (l_turb) {
                 rhoAlpha += myhalf * ( mu_turb(i, j  , k, eddy_y)
-                                  + mu_turb(i, j-1, k, eddy_y) );
+                                     + mu_turb(i, j-1, k, eddy_y) );
             }
 
-            bool ext_dir_on_ylo = ( (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind && v(i,dom_lo.y,k) >= zero) );
-            ext_dir_on_ylo &= (j == dom_lo.y);
+            bool ext_dir_on_ylo = ( (j == dom_lo.y) &&
+                                   ( (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir)      ||
+                                     (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
+                                     (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind && v(i,dom_lo.y,k) >= zero) ) );
 
-            bool ext_dir_on_yhi = ( (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind && v(i,dom_hi.y+1,k) <= zero) );
-            ext_dir_on_yhi &= (j == dom_hi.y+1);
+            bool ext_dir_on_yhi = ( (j == dom_hi.y+1) &&
+                                   ( (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir)      ||
+                                     (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
+                                     (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind && v(i,dom_hi.y+1,k) <= zero) ) );
 
             if (ext_dir_on_ylo) {
                 yflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j-1, k, prim_index)
@@ -174,7 +187,7 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
             Real rhoAlpha = rhoFace * alpha_mol;
             if (l_turb) {
                 rhoAlpha += myhalf * ( mu_turb(i, j, k  , eddy_z)
-                                  + mu_turb(i, j, k-1, eddy_z) );
+                                     + mu_turb(i, j, k-1, eddy_z) );
             }
 
             bool ext_dir_on_zlo = ( ((bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir) ||
@@ -208,7 +221,7 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
                                             - two*cell_prim(i, j, k, prim_index) ) * dz_inv;
                 } else {
                     zflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index)
-                                            - cell_prim(i, j, k-1, prim_index)) * dz_inv;
+                                              - cell_prim(i, j, k-1, prim_index)) * dz_inv;
                 }
             }
 
@@ -244,7 +257,20 @@ DiffusionSrcForState_EB (const Box& bx, const Box& domain,
             {
                 if (cfg_arr(i,j,k).isSingleValued()) {
 
-                    cell_rhs(i,j,k,qty_index) += barea_arr(i,j,k) * hfx_EB(i,j,k) / (vol * detJ(i,j,k));
+                    Real axm = ax_arr(i  ,j  ,k  );
+                    Real axp = ax_arr(i+1,j  ,k  );
+                    Real aym = ay_arr(i  ,j  ,k  );
+                    Real ayp = ay_arr(i  ,j+1,k  );
+                    Real azm = az_arr(i  ,j  ,k  );
+                    Real azp = az_arr(i  ,j  ,k+1);
+
+                    Real adx = (axm-axp) * dy * dz;
+                    Real ady = (aym-ayp) * dx * dz;
+                    Real adz = (azm-azp) * dx * dy;
+
+                    Real barea = std::sqrt(adx*adx + ady*ady + adz*adz);
+
+                    cell_rhs(i,j,k,qty_index) += barea * hfx_EB(i,j,k) / (vol * detJ(i,j,k));
                 }
             });
         }

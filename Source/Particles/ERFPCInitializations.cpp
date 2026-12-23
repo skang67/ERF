@@ -13,10 +13,15 @@ void ERFPC::readInputs ()
 
     ParmParse pp(m_name);
 
+    // Containers with their own initialization scheme opt out of these; the names
+    // are then theirs to define under the same prefix.
     m_initialization_type = ERFParticleInitializations::init_box_uniform;
-    pp.query("initial_distribution_type", m_initialization_type);
+    if (m_opts.read_particle_init) {
+        pp.query("initial_distribution_type", m_initialization_type);
+    }
 
-    if (m_initialization_type == ERFParticleInitializations::init_box_uniform)
+    if (m_opts.read_particle_init &&
+        m_initialization_type == ERFParticleInitializations::init_box_uniform)
     {
         Vector<Real> particle_box_lo(AMREX_SPACEDIM);
         Vector<Real> particle_box_hi(AMREX_SPACEDIM);
@@ -41,12 +46,14 @@ void ERFPC::readInputs ()
     }
 
     m_ppc_init = 1;
-    pp.query("initial_particles_per_cell", m_ppc_init);
+    if (m_opts.read_particle_init) {
+        pp.query("initial_particles_per_cell", m_ppc_init);
+    }
 
     m_advect_w_flow = true;
     pp.query("advect_with_flow", m_advect_w_flow);
 
-    m_advect_w_gravity = false;
+    m_advect_w_gravity = m_opts.advect_with_gravity;
     pp.query("advect_with_gravity", m_advect_w_gravity);
 
     m_inject_start_time = zero;
@@ -70,7 +77,7 @@ void ERFPC::readInputs ()
 }
 
 /*! Initialize particles in domain */
-void ERFPC::InitializeParticles (const Real time, const std::unique_ptr<MultiFab>& a_height_ptr)
+void ERFPC::InitializeParticles (const double time, const std::unique_ptr<MultiFab>& a_height_ptr)
 {
     BL_PROFILE("ERFPC::InitializeParticles");
 
@@ -98,6 +105,10 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
     const auto dx = Geom(lev).CellSizeArray();
     const auto plo = Geom(lev).ProbLoArray();
 
+    // Half-open [lo,hi) on the cell center keeps the particle cell count independent of box-grid alignment.
+    const Real blo0 = particle_init_domain.lo(0), blo1 = particle_init_domain.lo(1), blo2 = particle_init_domain.lo(2);
+    const Real bhi0 = particle_init_domain.hi(0), bhi1 = particle_init_domain.hi(1), bhi2 = particle_init_domain.hi(2);
+
     int particles_per_cell = m_ppc_init;
 
     iMultiFab num_particles( ParticleBoxArray(lev),
@@ -124,7 +135,10 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
                 //                      height_arr(i,j+1,0) + height_arr(i+1,j+1,0) );
                 // Real z = std::max((zh-z_sfc),zero);
 
-                if (particle_init_domain.contains(RealVect(x,y,z))) {
+                bool in_box = AMREX_D_TERM(   (x >= blo0) && (x < bhi0),
+                                           && (y >= blo1) && (y < bhi1),
+                                           && (z >= blo2) && (z < bhi2) );
+                if (in_box) {
                     num_particles_arr(i,j,k) = particles_per_cell;
                 }
             });
@@ -135,7 +149,10 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
                 Real x = plo[0] + (i + myhalf)*dx[0];
                 Real y = plo[1] + (j + myhalf)*dx[1];
                 Real z = plo[2] + (k + myhalf)*dx[2];
-                if (particle_init_domain.contains(RealVect(x,y,z))) {
+                bool in_box = AMREX_D_TERM(   (x >= blo0) && (x < bhi0),
+                                           && (y >= blo1) && (y < bhi1),
+                                           && (z >= blo2) && (z < bhi2) );
+                if (in_box) {
                     num_particles_arr(i,j,k) = particles_per_cell;
                 }
             });
@@ -167,11 +184,11 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
         particle_tile.resize(np);
         auto aos = &particle_tile.GetArrayOfStructs()[0];
         auto& soa = particle_tile.GetStructOfArrays();
-        auto* vx_ptr = soa.GetRealData(ERFParticlesRealIdxSoA::vx).data();
-        auto* vy_ptr = soa.GetRealData(ERFParticlesRealIdxSoA::vy).data();
-        auto* vz_ptr = soa.GetRealData(ERFParticlesRealIdxSoA::vz).data();
-        auto* mass_ptr = soa.GetRealData(ERFParticlesRealIdxSoA::mass).data();
-        auto* T_ptr = soa.GetRealData(ERFParticlesRealIdxSoA::temperature).data();
+        auto* vx_ptr = soa.GetRealData(ERFParticlesRealIdx::vx).data();
+        auto* vy_ptr = soa.GetRealData(ERFParticlesRealIdx::vy).data();
+        auto* vz_ptr = soa.GetRealData(ERFParticlesRealIdx::vz).data();
+        auto* mass_ptr = soa.GetRealData(ERFParticlesRealIdx::mass).data();
+        auto* T_ptr = soa.GetRealData(ERFParticlesRealIdx::temperature).data();
 
         const auto num_particles_arr = num_particles[mfi].array();
 
@@ -184,102 +201,7 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE( static_cast<Long>(pid + np) < LastParticleID,
                                           "Error: overflow on particle id numbers!" );
 
-        if (a_height_ptr && place_randomly_in_cells) {
-
-            const auto height_arr        = (*a_height_ptr)[mfi].array();
-
-            ParallelForRNG(tile_box, [=] AMREX_GPU_DEVICE (int i, int j, int k,
-                                                           const RandomEngine& rnd_engine) noexcept
-            {
-                int start = offset_arr(i,j,k);
-                for (int n = start; n < start+num_particles_arr(i,j,k); n++) {
-                    Real r[3] = {Random(rnd_engine), Random(rnd_engine), Random(rnd_engine)};
-                    Real v[3] = {zero, zero, zero};
-
-                    Real x = plo[0] + (i + r[0])*dx[0];
-                    Real y = plo[1] + (j + r[1])*dx[1];
-
-                    Real sx[] = { one - r[0], r[0]};
-                    Real sy[] = { one - r[1], r[1]};
-
-                    Real height_at_pxy_lo = zero;
-                    for (int ii = 0; ii < 2; ++ii) {
-                        for (int jj = 0; jj < 2; ++jj) {
-                            height_at_pxy_lo += sx[ii] * sy[jj] * height_arr(i+ii,j+jj,k);
-                        }
-                    }
-                    Real height_at_pxy_hi = zero;
-                    for (int ii = 0; ii < 2; ++ii) {
-                        for (int jj = 0; jj < 2; ++jj) {
-                            height_at_pxy_hi += sx[ii] * sy[jj] * height_arr(i+ii,j+jj,k+1);
-                        }
-                    }
-
-                    Real z = height_at_pxy_lo  + r[2] * (height_at_pxy_hi - height_at_pxy_lo);
-
-                    auto& p = aos[n];
-                    p.id()  = pid + n;
-                    p.cpu() = my_proc;
-
-                    p.pos(0) = x; p.pos(1) = y; p.pos(2) = z;
-
-                    p.idata(ERFParticlesIntIdxAoS::k) = k;
-
-                    vx_ptr[n] = v[0]; vy_ptr[n] = v[1]; vz_ptr[n] = v[2];
-
-                    mass_ptr[n] = Real(1.0e-6);
-                    T_ptr[n] = zero;
-               }
-            });
-
-        } else if (a_height_ptr && !place_randomly_in_cells) {
-
-            const auto height_arr        = (*a_height_ptr)[mfi].array();
-
-            ParallelFor(tile_box, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-            {
-                int start = offset_arr(i,j,k);
-                for (int n = start; n < start+num_particles_arr(i,j,k); n++) {
-                    Real r[3] = {Real(0.3), Real(0.7), fourth};
-                    Real v[3] = {zero, zero, zero};
-
-                    Real x = plo[0] + (i + r[0])*dx[0];
-                    Real y = plo[1] + (j + r[1])*dx[1];
-
-                    Real sx[] = { one - r[0], r[0]};
-                    Real sy[] = { one - r[1], r[1]};
-
-                    Real height_at_pxy_lo = zero;
-                    for (int ii = 0; ii < 2; ++ii) {
-                        for (int jj = 0; jj < 2; ++jj) {
-                            height_at_pxy_lo += sx[ii] * sy[jj] * height_arr(i+ii,j+jj,k);
-                        }
-                    }
-                    Real height_at_pxy_hi = zero;
-                    for (int ii = 0; ii < 2; ++ii) {
-                        for (int jj = 0; jj < 2; ++jj) {
-                            height_at_pxy_hi += sx[ii] * sy[jj] * height_arr(i+ii,j+jj,k+1);
-                        }
-                    }
-
-                    Real z = height_at_pxy_lo  + r[2] * (height_at_pxy_hi - height_at_pxy_lo);
-
-                    auto& p = aos[n];
-                    p.id()  = pid + n;
-                    p.cpu() = my_proc;
-
-                    p.pos(0) = x; p.pos(1) = y; p.pos(2) = z;
-
-                    p.idata(ERFParticlesIntIdxAoS::k) = k;
-
-                    vx_ptr[n] = v[0]; vy_ptr[n] = v[1]; vz_ptr[n] = v[2];
-
-                    mass_ptr[n] = Real(1.0e-6);
-                    T_ptr[n] = zero;
-               }
-            });
-
-        } else if (!a_height_ptr && place_randomly_in_cells) {
+        if (place_randomly_in_cells) {
 
             ParallelForRNG(tile_box, [=] AMREX_GPU_DEVICE (int i, int j, int k,
                                                            const RandomEngine& rnd_engine) noexcept
@@ -299,8 +221,6 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
 
                     p.pos(0) = x; p.pos(1) = y; p.pos(2) = z;
 
-                    p.idata(ERFParticlesIntIdxAoS::k) = k;
-
                     vx_ptr[n] = v[0]; vy_ptr[n] = v[1]; vz_ptr[n] = v[2];
 
                     mass_ptr[n] = Real(1.0e-6);
@@ -308,7 +228,7 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
                }
             });
 
-        } else { // if (!a_height_ptr && !place_randomly_in_cells) {
+        } else {
 
             ParallelFor(tile_box, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
             {
@@ -326,8 +246,6 @@ void ERFPC::initializeParticlesUniformDistributionInBox (const std::unique_ptr<M
                     p.cpu() = my_proc;
 
                     p.pos(0) = x; p.pos(1) = y; p.pos(2) = z;
-
-                    p.idata(ERFParticlesIntIdxAoS::k) = k;
 
                     vx_ptr[n] = v[0]; vy_ptr[n] = v[1]; vz_ptr[n] = v[2];
 

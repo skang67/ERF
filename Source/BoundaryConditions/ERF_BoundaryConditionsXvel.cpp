@@ -3,24 +3,43 @@
 
 using namespace amrex;
 
-/*
+/**
  * Impose lateral boundary conditions on x-component of velocity
  *
- * @param[in] dest_arr Array4 of the quantity to be filled
- * @param[in] bx       box associated with this data
- * @param[in] domain   computational domain
- * @param[in] bccomp   index into m_domain_bcs_type
+ * @param[in,out] dest_arr Array4 of the quantity to be filled
+ * @param[in]     xvel_arr x-velocity used to determine upwind Dirichlet inflow
+ * @param[in]     yvel_arr y-velocity used to determine upwind Dirichlet inflow
+ * @param[in]     bx       box associated with this data
+ * @param[in]     domain   computational domain
+ * @param[in]     bccomp   index into m_domain_bcs_type
+ * @param[in]     time     time at which the data should be filled
  */
 
 void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
                                                 const Array4<Real const>& xvel_arr,
                                                 const Array4<Real const>& yvel_arr,
                                                 const Box& bx, const Box& domain, int bccomp,
-                                                const Real /*time*/)
+                                                const double /*time*/)
 {
     BL_PROFILE_VAR("impose_lateral_xvel_bcs()",impose_lateral_xvel_bcs);
     const auto& dom_lo = lbound(domain);
     const auto& dom_hi = ubound(domain);
+
+    //
+    // An ext_dir_upwind face decides inflow against the face velocity, but the box we
+    // loop over does not always have a face velocity at every one of its cells: the
+    // state carries one more lateral ghost than the velocities do (ngrow_state =
+    // ComputeGhostCells()+1 against ngrow_vels = ComputeGhostCells()), and a velocity
+    // box is nodal in its own direction where the array being read is cell centered.
+    // Either way the outermost ghost cells have no velocity of their own, so sample
+    // the nearest one that exists. Cells already inside the velocity array are
+    // unaffected; only that outermost layer changes, and it previously read out of
+    // bounds.
+    //
+    const auto& xvel_lo = lbound(xvel_arr);
+    const auto& xvel_hi = ubound(xvel_arr);
+    const auto& yvel_lo = lbound(yvel_arr);
+    const auto& yvel_hi = ubound(yvel_arr);
 
     // xlo: ori = 0
     // ylo: ori = 1
@@ -60,12 +79,13 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
         ParallelFor(bx_xlo, bx_xlo_face,
             [=] AMREX_GPU_DEVICE (int i, int j, int k)
             {
-                int iflip = dom_lo.x - i;
+                int iflip = 2*dom_lo.x - i;
                 if (bc_ptr[0].lo(0) == ERFBCType::ext_dir) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][0];
-                } else if (bc_ptr[0].lo(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_lo.x,j,k) >= zero) {
+                } else if (bc_ptr[0].lo(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_lo.x,Clamp(j,xvel_lo.y,xvel_hi.y),Clamp(k,xvel_lo.z,xvel_hi.z)) >= zero) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][0];
-                } else if (bc_ptr[0].lo(0) == ERFBCType::foextrap) {
+                } else if (bc_ptr[0].lo(0) == ERFBCType::foextrap ||
+                           bc_ptr[0].lo(0) == ERFBCType::ext_dir_upwind) {  // outflow part of an inflow_outflow face
                     dest_arr(i,j,k) =  dest_arr(dom_lo.x,j,k);
                 } else if (bc_ptr[0].lo(0) == ERFBCType::open) {
                     dest_arr(i,j,k) =  dest_arr(dom_lo.x,j,k);
@@ -85,7 +105,7 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
             {
                 if (bc_ptr[0].lo(0) == ERFBCType::ext_dir) {
                       dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][0];
-                } else if (bc_ptr[0].lo(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_lo.x,j,k) >= zero) {
+                } else if (bc_ptr[0].lo(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_lo.x,Clamp(j,xvel_lo.y,xvel_hi.y),Clamp(k,xvel_lo.z,xvel_hi.z)) >= zero) {
                       dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][0];
                 } else if (bc_ptr[0].lo(0) == ERFBCType::neumann_int) {
                       dest_arr(i,j,k) = (Real(4.0)*dest_arr(dom_lo.x+1,j,k) - dest_arr(dom_lo.x+2,j,k))/three;
@@ -98,9 +118,10 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
                 int iflip =  2*(dom_hi.x + 1) - i;
                 if (bc_ptr[0].hi(0) == ERFBCType::ext_dir) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][3];
-                } else if (bc_ptr[0].hi(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_hi.x+1,j,k) <= zero) {
+                } else if (bc_ptr[0].hi(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_hi.x+1,Clamp(j,xvel_lo.y,xvel_hi.y),Clamp(k,xvel_lo.z,xvel_hi.z)) <= zero) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][3];
-                } else if (bc_ptr[0].hi(0) == ERFBCType::foextrap) {
+                } else if (bc_ptr[0].hi(0) == ERFBCType::foextrap ||
+                           bc_ptr[0].hi(0) == ERFBCType::ext_dir_upwind) {  // outflow part of an inflow_outflow face
                     dest_arr(i,j,k) =  dest_arr(dom_hi.x+1,j,k);
                 } else if (bc_ptr[0].hi(0) == ERFBCType::open) {
                     dest_arr(i,j,k) =  dest_arr(dom_hi.x+1,j,k);
@@ -120,7 +141,7 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
             {
                 if (bc_ptr[0].hi(0) == ERFBCType::ext_dir) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][3];
-                } else if (bc_ptr[0].hi(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_hi.x+1,j,k) <= zero) {
+                } else if (bc_ptr[0].hi(0) == ERFBCType::ext_dir_upwind && xvel_arr(dom_hi.x+1,Clamp(j,xvel_lo.y,xvel_hi.y),Clamp(k,xvel_lo.z,xvel_hi.z)) <= zero) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][3];
                 } else if (bc_ptr[0].hi(0) == ERFBCType::neumann_int) {
                     dest_arr(i,j,k) = (Real(4.0)*dest_arr(dom_hi.x,j,k) - dest_arr(dom_hi.x-1,j,k))/three;
@@ -137,12 +158,13 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
         Box bx_yhi(bx);  bx_yhi.setSmall(1,dom_hi.y+1);
         ParallelFor(bx_ylo, bx_yhi,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) {
-                int jflip = dom_lo.y - 1 - j;
+                int jflip = 2*dom_lo.y - 1 - j;
                 if (bc_ptr[0].lo(1) == ERFBCType::ext_dir) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][1];
-                } else if (bc_ptr[0].lo(1) == ERFBCType::ext_dir_upwind && yvel_arr(i,dom_lo.y,k) >= zero) {
+                } else if (bc_ptr[0].lo(1) == ERFBCType::ext_dir_upwind && yvel_arr(Clamp(i,yvel_lo.x,yvel_hi.x),dom_lo.y,Clamp(k,yvel_lo.z,yvel_hi.z)) >= zero) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][1];
-                } else if (bc_ptr[0].lo(1) == ERFBCType::foextrap) {
+                } else if (bc_ptr[0].lo(1) == ERFBCType::foextrap ||
+                           bc_ptr[0].lo(1) == ERFBCType::ext_dir_upwind) {  // outflow part of an inflow_outflow face
                     dest_arr(i,j,k) =  dest_arr(i,dom_lo.y,k);
                 } else if (bc_ptr[0].lo(1) == ERFBCType::open) {
                     dest_arr(i,j,k) =  dest_arr(i,dom_lo.y,k);
@@ -159,9 +181,10 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
                 int jflip =  2*dom_hi.y + 1 - j;
                 if (bc_ptr[0].hi(1) == ERFBCType::ext_dir) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][4];
-                } else if (bc_ptr[0].hi(1) == ERFBCType::ext_dir_upwind && yvel_arr(i,dom_hi.y+1,k) <= zero) {
+                } else if (bc_ptr[0].hi(1) == ERFBCType::ext_dir_upwind && yvel_arr(Clamp(i,yvel_lo.x,yvel_hi.x),dom_hi.y+1,Clamp(k,yvel_lo.z,yvel_hi.z)) <= zero) {
                     dest_arr(i,j,k) = (xvel_bc_ptr) ? xvel_bc_ptr[k] : l_bc_extdir_vals_d[0][4];
-                } else if (bc_ptr[0].hi(1) == ERFBCType::foextrap) {
+                } else if (bc_ptr[0].hi(1) == ERFBCType::foextrap ||
+                           bc_ptr[0].hi(1) == ERFBCType::ext_dir_upwind) {  // outflow part of an inflow_outflow face
                     dest_arr(i,j,k) =  dest_arr(i,dom_hi.y,k);
                 } else if (bc_ptr[0].hi(1) == ERFBCType::open) {
                     dest_arr(i,j,k) =  dest_arr(i,dom_hi.y,k);
@@ -180,25 +203,30 @@ void ERFPhysBCFunct_u::impose_lateral_xvel_bcs (const Array4<Real>& dest_arr,
     Gpu::streamSynchronize();
 }
 
-/*
+/**
  * Impose vertical boundary conditions on x-component of velocity
  *
- * @param[in] dest_arr  the Array4 of the quantity to be filled
- * @param[in] bx        the box associated with this data
- * @param[in] domain    the computational domain
- * @param[in] z_phys_nd height coordinate at nodes
- * @param[in] dxInv     inverse cell size array
- * @param[in] bccomp    index into m_domain_bcs_type
+ * @param[in,out] dest_arr  the Array4 of the quantity to be filled
+ * @param[in]     bx        the box associated with this data
+ * @param[in]     domain    the computational domain
+ * @param[in]     z_phys_nd height coordinate at nodes
+ * @param[in]     mf_x      map factor m_x at the x faces
+ * @param[in]     mf_y      map factor m_y at the x faces
+ * @param[in]     dxInv     inverse cell size array
+ * @param[in]     bccomp    index into m_domain_bcs_type
+ * @param[in]     time      time at which the data should be filled
  */
 void ERFPhysBCFunct_u::impose_vertical_xvel_bcs (const Array4<Real>& dest_arr,
                                                  const Box& bx, const Box& domain,
                                                  const Array4<Real const>& z_phys_nd,
+                                                 const Array4<Real const>& mf_x,
+                                                 const Array4<Real const>& mf_y,
                                                  const GpuArray<Real,AMREX_SPACEDIM> dxInv,
                                                  int bccomp,
 #ifdef ERF_USE_TERRAIN_VELOCITY
-                                                 const Real time)
+                                                 const double time)
 #else
-                                                 const Real /*time*/)
+                                                 const double /*time*/)
 #endif
 {
     BL_PROFILE_VAR("impose_vertical_xvel_bcs()",impose_vertical_xvel_bcs);
@@ -236,7 +264,7 @@ void ERFPhysBCFunct_u::impose_vertical_xvel_bcs (const Array4<Real>& dest_arr,
         Box bx_zhi(bx);  bx_zhi.setSmall(2,dom_hi.z+1);
         ParallelFor(bx_zlo, bx_zhi,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) {
-                int kflip = dom_lo.z - 1 - k;
+                int kflip = 2*dom_lo.z - 1 - k;
                 if (bc_ptr[0].lo(2) == ERFBCType::ext_dir) {
                     #ifdef ERF_USE_TERRAIN_VELOCITY
                         dest_arr(i,j,k) = prob->compute_terrain_velocity(time);
@@ -283,6 +311,9 @@ void ERFPhysBCFunct_u::impose_vertical_xvel_bcs (const Array4<Real>& dest_arr,
         const auto& zphys_lo = lbound(Box(z_phys_nd));
         const auto& zphys_hi = ubound(Box(z_phys_nd));
 
+        const auto& mf_lo = lbound(Box(mf_x));
+        const auto& mf_hi = ubound(Box(mf_x));
+
         // Neumann conditions (d<var>/dn = 0) must be aware of the surface normal with terrain.
         // An additional source term arises from d<var>/dx & d<var>/dy & met_h_xi/eta/zeta.
         //=====================================================================================
@@ -313,6 +344,14 @@ void ERFPhysBCFunct_u::impose_vertical_xvel_bcs (const Array4<Real>& dest_arr,
                 Real met_h_eta  = Compute_h_eta_AtIface (ii, jj, k0, dxInv, z_phys_nd);
                 Real met_h_zeta = Compute_h_zeta_AtIface(ii, jj, k0, dxInv, z_phys_nd);
 
+                // Map factors at the face, clamped to the (2D) map-factor box
+                int im = amrex::min(amrex::max(ii,mf_lo.x),mf_hi.x);
+                int jm = amrex::min(amrex::max(jj,mf_lo.y),mf_hi.y);
+                Real mfx = (mf_x) ? mf_x(im,jm,0) : one;
+                Real mfy = (mf_y) ? mf_y(im,jm,0) : one;
+                Real slope_x = mfx * met_h_xi;
+                Real slope_y = mfy * met_h_eta;
+
                 // GradX at IJK location inside domain -- this relies on the assumption that we have
                 // used foextrap for quantities outside the domain to define the gradient as zero
                 Real GradVarx, GradVary;
@@ -338,11 +377,11 @@ void ERFPhysBCFunct_u::impose_vertical_xvel_bcs (const Array4<Real>& dest_arr,
                     GradVary = myhalf * dxInv[1] * (dest_arr(i,j+1,k0) - dest_arr(i,j-1,k0));
                 }
 
-                // Prefactor
-                Real met_fac =  met_h_zeta / ( met_h_xi*met_h_xi + met_h_eta*met_h_eta + one );
+                // Prefactor, with the physical slopes m_x h_xi and m_y h_eta
+                Real met_fac =  met_h_zeta / ( slope_x*slope_x + slope_y*slope_y + one );
 
                 // Accumulate in bottom ghost cell (EXTRAP already populated)
-                dest_arr(i,j,k) -= dz * met_fac * ( met_h_xi * GradVarx + met_h_eta * GradVary );
+                dest_arr(i,j,k) -= dz * met_fac * ( mfx * slope_x * GradVarx + mfy * slope_y * GradVary );
             });
         } // foextrap
     } //m_z_phys_nd

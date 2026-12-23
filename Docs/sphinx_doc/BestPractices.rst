@@ -30,17 +30,20 @@ Large-Eddy Simulations
     may remain numerically stable but without any upwinding or numerical
     diffusion, these results should be carefully interpreted.
 
-  - For higher-order central differencing alone (i.e., without any added
-    upwinding), at least 5% numerical diffusion should be included to stabilize
-    the solution; this was tested with ``Centered_6th``. Note that this does not
-    necessarily kill the numerical noise and is only for numerical stability.
-    These options are identical to WRF's ``diff_6th_opt`` (default: off) and
-    ``diff_6th_factor`` (default: 12%) options.
+  ..
+     The 6th-order numerical diffusion is currently deactivated; restore this
+     item when it is re-enabled.
 
-    .. code-block:: python
+     - For higher-order central differencing alone (i.e., without any added
+       upwinding), at least 5% numerical diffusion should be included to stabilize
+       the solution; this was tested with ``Centered_6th``. Note that this does not
+       necessarily kill the numerical noise and is only for numerical stability.
+       These options are identical to WRF's ``diff_6th_opt`` (default: off) and
+       ``diff_6th_factor`` (default: 12%) options.
 
-       erf.use_NumDiff  = true
-       erf.NumDiffCoeff = 0.05
+       .. code-block:: python
+
+          erf.num_diff_coeff = 0.05
 
 * Time Integration
 
@@ -73,6 +76,9 @@ Large-Eddy Simulations
     integration--i.e., larger time steps with more substeps--is possible. We
     note that ERF LESs with 10 or more fast timesteps have successfully been
     run but your mileage may vary.
+  - The slow timestep must still respect the CFL limit min(``erf.cfl``, 0.8):
+    a larger ``erf.fixed_dt`` is lowered to that Courant number, with a
+    message, unless ``erf.fixed_dt_cfl_limit = false``.
 
 
 Single-Column Model

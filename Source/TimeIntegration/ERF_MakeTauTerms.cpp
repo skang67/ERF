@@ -6,6 +6,7 @@
 #include "ERF_TI_slow_headers.H"
 #include "ERF_EOS.H"
 #include "ERF_Utils.H"
+#include "ERF_LogShear.H"
 
 using namespace amrex;
 
@@ -22,12 +23,15 @@ void erf_make_tau_terms (int level, int nrk,
                          MultiFab* eddyDiffs,
                          const Geometry geom,
                          const SolverChoice& solverChoice,
-                         std::unique_ptr<SurfaceLayer>& /*SurfLayer*/,
+                         const amrex::Vector<std::unique_ptr<SurfaceLayer>>& SurfLayer,
                          Gpu::DeviceVector<Real>& stretched_dz_d,
                          const MultiFab& detJ,
                          Vector<std::unique_ptr<MultiFab>>& mapfac,
                          const MultiFab& ax, const MultiFab& ay, const MultiFab& az,
-                         const eb_& ebfact)
+                         const eb_& ebfact,
+                         const MultiFab* ib_wall_face13,
+                         const MultiFab* ib_wall_face23,
+                         const MultiFab* walldist)
 {
     BL_PROFILE_REGION("erf_make_tau_terms()");
 
@@ -38,6 +42,7 @@ void erf_make_tau_terms (int level, int nrk,
 
     const bool    l_use_terrain_fitted_coords = (solverChoice.mesh_type != MeshType::ConstantDz);
     const bool    l_moving_terrain = (solverChoice.terrain_type == TerrainType::MovingFittedMesh);
+    const bool    periodic_z = solverChoice.dycore_periodic_z(geom.isPeriodic(2), level);
     if (l_moving_terrain) AMREX_ALWAYS_ASSERT (l_use_terrain_fitted_coords);
 
 
@@ -49,13 +54,29 @@ void erf_make_tau_terms (int level, int nrk,
                                     tc.pbl_type  == PBLType::MYJ         ||
                                     tc.pbl_type  == PBLType::MYNN25      ||
                                     tc.pbl_type  == PBLType::MYNNEDMF    ||
-                                    tc.pbl_type  == PBLType::YSU  ||
+                                    tc.pbl_type  == PBLType::YSU         ||
                                     tc.pbl_type  == PBLType::MRF);
 
     const bool need_SmnSmn      = (tc.les_type  == LESType::Deardorff ||
                                    tc.rans_type == RANSType::kEqn);
 
-    const bool do_implicit = (solverChoice.vert_implicit_fac[nrk] > 0) && solverChoice.implicit_momentum_diffusion;
+    // k-eqn RANS, erf.rans_shear_stencil = log_law: the vertical shear in SmnSmn is the
+    // log-consistent one (ERF_LogShear.H), from the wall distance and the surface layer's z0
+    const bool l_log_shear = (tc.rans_type == RANSType::kEqn &&
+                              tc.rans_shear_stencil == RANSShearStencil::log_law);
+    const MultiFab* z0_log_shear = nullptr;
+    if (l_log_shear) {
+        const auto& sl_zlo = SurfLayer[Orientation(Direction::z, Orientation::low)];
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(sl_zlo != nullptr && walldist != nullptr,
+            "erf.rans_shear_stencil = log_law needs zlo.type = surface_layer and the RANS wall distance");
+        z0_log_shear = sl_zlo->get_z0(level);
+    }
+
+    const bool do_implicit = (solverChoice.vert_implicit_fac[level][nrk] > 0) &&
+                             solverChoice.do_implicit_momentum_diffusion(level);
+    // erf.implicit_terrain_metric: the implicit solve also takes the compact terrain-metric
+    // term, so the explicit part it removes (Tau_corr) must hold it as well
+    const bool l_implicit_metric = do_implicit && solverChoice.implicit_terrain_metric;
 
     const Box& domain = geom.Domain();
     const int domlo_z = domain.smallEnd(2);
@@ -119,15 +140,15 @@ void erf_make_tau_terms (int level, int nrk,
             Array4<const Real> apy{};
             Array4<const Real> apz{};
             if (solverChoice.terrain_type == TerrainType::EB) {
-                EBCellFlagFab const& cflag_fab = (ebfact.get_const_factory())->getMultiEBCellFlagFab()[mfi];
+                auto const& eb_factory = ebfact.get_const_factory();
+                EBCellFlagFab const& cflag_fab = eb_factory->getMultiEBCellFlagFab()[mfi];
                 cflag  = cflag_fab.const_array();
+                vfrac = eb_factory->getVolFrac().const_array(mfi);
                 if (cflag_fab.getType(valid_bx) == FabType::singlevalued) {
-                    vfrac = (ebfact.get_const_factory())->getVolFrac().const_array(mfi);
-                    apx = (ebfact.get_const_factory())->getAreaFrac()[0]->const_array(mfi);
-                    apy = (ebfact.get_const_factory())->getAreaFrac()[1]->const_array(mfi);
-                    apz = (ebfact.get_const_factory())->getAreaFrac()[2]->const_array(mfi);
+                    apx = eb_factory->getAreaFrac()[0]->const_array(mfi);
+                    apy = eb_factory->getAreaFrac()[1]->const_array(mfi);
+                    apz = eb_factory->getAreaFrac()[2]->const_array(mfi);
                 } else {
-                    vfrac = detJ.const_array(mfi);
                     apx = ax.const_array(mfi);
                     apy = ay.const_array(mfi);
                     apz = az.const_array(mfi);
@@ -163,14 +184,14 @@ void erf_make_tau_terms (int level, int nrk,
             tbxxz.grow(IntVect(1,1,0));
             tbxyz.grow(IntVect(1,1,0));
 
-            if (bxcc.smallEnd(2) != domain.smallEnd(2)) {
+            if (periodic_z || bxcc.smallEnd(2) != domain.smallEnd(2)) {
                  bxcc.growLo(2,1);
                 tbxxy.growLo(2,1);
                 tbxxz.growLo(2,1);
                 tbxyz.growLo(2,1);
             }
 
-            if (bxcc.bigEnd(2) != domain.bigEnd(2)) {
+            if (periodic_z || bxcc.bigEnd(2) != domain.bigEnd(2)) {
                  bxcc.growHi(2,1);
                 tbxxy.growHi(2,1);
                 tbxxz.growHi(2,1);
@@ -205,15 +226,6 @@ void erf_make_tau_terms (int level, int nrk,
             Array4<Real> s23_corr = (do_implicit) ? S23_for_impl.array() : Array4<Real>{};
             Array4<Real> tau13_corr = (do_implicit) ? Tau_corr_lev[0]->array(mfi) : Array4<Real>{};
             Array4<Real> tau23_corr = (do_implicit) ? Tau_corr_lev[1]->array(mfi) : Array4<Real>{};
-#ifdef ERF_IMPLICIT_W
-            FArrayBox S33_for_impl;
-            S33_for_impl.resize( bxcc,1,The_Async_Arena());
-            Array4<Real> s33_corr = (do_implicit) ? S33_for_impl.array() : Array4<Real>{};
-            Array4<Real> tau33_corr = (do_implicit) ? Tau_corr_lev[2]->array(mfi) : Array4<Real>{};
-#else
-            Array4<Real> s33_corr = Array4<Real>{};
-            Array4<Real> tau33_corr = Array4<Real>{};
-#endif
 
             // Calculate the magnitude of the strain-rate tensor squared if
             // using Deardorff or k-eqn RANS. This contributes to the production
@@ -225,23 +237,22 @@ void erf_make_tau_terms (int level, int nrk,
             //
             // These are the steps taken below...
             //
-            // one Calculate expansion rate
+            // 1. Calculate expansion rate
             //    - will be added to the normal strain rates in ComputeStress
             //
-            // two Call ComputeStrain
+            // 2. Call ComputeStrain
             //    - IMPLICIT path: s31_corr and s32_corr are modified in here
             //
-            // three Call ComputeSmnSmn, if needed for turbulence model
+            // 3. Call ComputeSmnSmn, if needed for turbulence model
             //
-            // Real(4.) Call ComputeStress
+            // 4. Call ComputeStress
             //    - add expansion rates to terms on diagonal
             //    - multiply strain rates by diffusivities, with the total
             //      viscosity calculated as the sum of a constant viscosity (or
             //      constant alpha with mu = rho*alpha) and the eddy viscosity
             //      from the turbulence model
-            //    - IMPLICIT path: s33_corr is modified in here
             //
-            // Real(5.) Copy temp Sij fabs into Tau_lev multifabs
+            // 5. Copy temp Sij fabs into Tau_lev multifabs
             //    - stress tensor is symmetric if no terrain and no implicit diffusion
             //    - otherwise, stress tensor is asymmetric
             //
@@ -261,12 +272,16 @@ void erf_make_tau_terms (int level, int nrk,
                 // *****************************************************************************
                 {
                 BL_PROFILE("slow_rhs_making_er_S");
+                const int nz_dz = domhi_z - domlo_z + 1;
                 ParallelFor(bxcc, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
                 {
+                    const int kw = periodic_z
+                        ? (domlo_z + ((k - domlo_z) % nz_dz + nz_dz) % nz_dz)
+                        : amrex::max(domlo_z, amrex::min(domhi_z, k));
                     Real mfsq = mf_mx(i,j,0)*mf_my(i,j,0);
                     er_arr(i,j,k) = (u(i+1, j  , k  )/mf_uy(i+1,j,0) - u(i, j, k)/mf_uy(i,j,0))*dxInv[0] * mfsq +  // == du / (dη/dy) * (1/dξ) * (dξ/dx)*(dη/dy) = du/dx
                                     (v(i  , j+1, k  )/mf_vx(i,j+1,0) - v(i, j, k)/mf_vx(i,j,0))*dxInv[1] * mfsq +  // == dv / (dξ/dx) * (1/dη) * (dξ/dx)*(dη/dy) = dv/dy
-                                    (w(i  , j  , k+1)                - w(i, j, k)             )/dz_ptr[k];
+                                    (w(i  , j  , k+1)                - w(i, j, k)             )/dz_ptr[kw];
                 });
                 } // end profile
 
@@ -294,6 +309,11 @@ void erf_make_tau_terms (int level, int nrk,
                                                         s11,s22,s33,
                                                         s12,s13,s23);
                     });
+                    if (l_log_shear) {
+                        log_shear::correct_box(bx, domain, SmnSmn_a, u, v, s13, s23,
+                                               walldist->const_array(mfi),
+                                               z0_log_shear->const_array(mfi), z_nd);
+                    }
                 }
 
                 // *****************************************************************************
@@ -306,6 +326,16 @@ void erf_make_tau_terms (int level, int nrk,
                 tbxxy.grow(IntVect(-1,-1,0));
                 tbxxz.grow(IntVect(-1,-1,0));
                 tbxyz.grow(IntVect(-1,-1,0));
+                if (periodic_z || tbxxy.smallEnd(2) > domlo_z) {
+                    tbxxy.growLo(2,-1);
+                    tbxxz.growLo(2,-1);
+                    tbxyz.growLo(2,-1);
+                }
+                if (periodic_z || tbxxy.bigEnd(2) < domhi_z) {
+                    tbxxy.growHi(2,-1);
+                    tbxxz.growHi(2,-1);
+                    tbxyz.growHi(2,-1);
+                }
 
                 if (!l_use_turb) {
                     ComputeStressConsVisc_S(bxcc, tbxxy, tbxxz, tbxyz, mu_eff,
@@ -315,9 +345,9 @@ void erf_make_tau_terms (int level, int nrk,
                                             s13, s31,
                                             s23, s32,
                                             er_arr,
-                                            mf_mx, mf_ux, mf_vx,
-                                            mf_my, mf_uy, mf_vy,
-                                            s13_corr, s23_corr, s33_corr);
+                                            mf_mx, mf_vx,
+                                            mf_my, mf_uy,
+                                            s13_corr, s23_corr);
                 } else {
                     ComputeStressVarVisc_S(bxcc, tbxxy, tbxxz, tbxyz, mu_eff, mu_turb,
                                            cell_data,
@@ -326,9 +356,9 @@ void erf_make_tau_terms (int level, int nrk,
                                            s13, s31,
                                            s23, s32,
                                            er_arr,
-                                           mf_mx, mf_ux, mf_vx,
-                                           mf_my, mf_uy, mf_vy,
-                                           s13_corr, s23_corr, s33_corr);
+                                           mf_mx, mf_vx,
+                                           mf_my, mf_uy,
+                                           s13_corr, s23_corr);
                 }
 
                 // Remove halo cells from tau_ii but extend across valid_box bdry
@@ -344,7 +374,6 @@ void erf_make_tau_terms (int level, int nrk,
                     tau11(i,j,k) = s11(i,j,k);
                     tau22(i,j,k) = s22(i,j,k);
                     tau33(i,j,k) = s33(i,j,k);
-                    if (tau33_corr) tau33_corr(i,j,k) = s33_corr(i,j,k);
                 });
 
                 ParallelFor(tbxxy, tbxxz, tbxyz,
@@ -389,9 +418,11 @@ void erf_make_tau_terms (int level, int nrk,
 
                 // First create Omega using velocity (not momentum)
                 Array4<Real> omega_arr = Omega.array();
+                // On a moving surface, OmegaFromW at k = 0 is the surface velocity z_t, not zero
+                const bool l_moving_surface = (solverChoice.terrain_type == TerrainType::MovingFittedMesh);
                 ParallelFor(gbxo, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
                 {
-                    omega_arr(i,j,k) = (k == 0) ? zero : OmegaFromW(i,j,k,w(i,j,k),u,v,
+                    omega_arr(i,j,k) = (k == 0 && !l_moving_surface) ? zero : OmegaFromW(i,j,k,w(i,j,k),u,v,
                                                                   mf_ux,mf_vy,z_nd,dxInv);
                 });
 
@@ -448,6 +479,11 @@ void erf_make_tau_terms (int level, int nrk,
                                                         s11,s22,s33,
                                                         s12,s13,s23);
                     });
+                    if (l_log_shear) {
+                        log_shear::correct_box(bx, domain, SmnSmn_a, u, v, s13, s23,
+                                               walldist->const_array(mfi),
+                                               z0_log_shear->const_array(mfi), z_nd);
+                    }
                 }
 
                 // *****************************************************************************
@@ -471,7 +507,8 @@ void erf_make_tau_terms (int level, int nrk,
                                             er_arr, z_nd, detJ_arr, dxInv,
                                             mf_mx, mf_ux, mf_vx,
                                             mf_my, mf_uy, mf_vy,
-                                            s13_corr, s23_corr, s33_corr);
+                                            s13_corr, s23_corr,
+                                            l_implicit_metric);
                 } else {
                     ComputeStressVarVisc_T(bxcc, tbxxy, tbxxz, tbxyz, mu_eff, mu_turb,
                                            cell_data,
@@ -482,7 +519,8 @@ void erf_make_tau_terms (int level, int nrk,
                                            er_arr, z_nd, detJ_arr, dxInv,
                                            mf_mx, mf_ux, mf_vx,
                                            mf_my, mf_uy, mf_vy,
-                                           s13_corr, s23_corr, s33_corr);
+                                           s13_corr, s23_corr,
+                                           l_implicit_metric);
                 }
 
                 // Remove halo cells from tau_ii but extend across valid_box bdry
@@ -498,7 +536,6 @@ void erf_make_tau_terms (int level, int nrk,
                     tau11(i,j,k) = s11(i,j,k);
                     tau22(i,j,k) = s22(i,j,k);
                     tau33(i,j,k) = s33(i,j,k);
-                    if (tau33_corr) tau33_corr(i,j,k) = s33_corr(i,j,k);
                 });
 
                 ParallelFor(tbxxy, tbxxz, tbxyz,
@@ -576,6 +613,49 @@ void erf_make_tau_terms (int level, int nrk,
                 }
                 } // end profile
 
+                // Fraction-stress immersed wall law: the strain on the bottom face of the wall cell is
+                // the strain on the face above, as on the zlo face of flat ground, whose hoextrap ghost
+                // (2 u_0 - u_1) gives the first cell the gradient of the face above. The TKE production
+                // of the wall cell then does not see the solid below as a no-slip wall. (The stress on
+                // that face is zeroed below: the wall law supplies it.) One wall face per column, and
+                // the face above is never one, so the copy has no read/write overlap. The copy comes
+                // first, so the wall face carries the unscaled strain; the face above the wall cell
+                // is then scaled by the spacing factor of erf.if_wall_face_spacing.
+                if (ib_wall_face13 && ib_wall_face23) {
+                    auto const m13 = ib_wall_face13->const_array(mfi);
+                    auto const m23 = ib_wall_face23->const_array(mfi);
+                    Box xz = tbxxz & ib_wall_face13->fabbox(mfi.index()); xz.growHi(2, -1);
+                    Box yz = tbxyz & ib_wall_face23->fabbox(mfi.index()); yz.growHi(2, -1);
+                    const Box xz_all = tbxxz & ib_wall_face13->fabbox(mfi.index());
+                    const Box yz_all = tbxyz & ib_wall_face23->fabbox(mfi.index());
+                    ParallelFor(xz, yz,
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        if (m13(i,j,k) == zero) {
+                            s13(i,j,k) = s13(i,j,k+1);
+                            if (s13_corr) s13_corr(i,j,k) = s13_corr(i,j,k+1);
+                        }
+                    },
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        if (m23(i,j,k) == zero) {
+                            s23(i,j,k) = s23(i,j,k+1);
+                            if (s23_corr) s23_corr(i,j,k) = s23_corr(i,j,k+1);
+                        }
+                    });
+                    ParallelFor(xz_all, yz_all,
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        if (m13(i,j,k) != zero) {
+                            s13(i,j,k) *= m13(i,j,k);
+                            if (s13_corr) s13_corr(i,j,k) *= m13(i,j,k);
+                        }
+                    },
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        if (m23(i,j,k) != zero) {
+                            s23(i,j,k) *= m23(i,j,k);
+                            if (s23_corr) s23_corr(i,j,k) *= m23(i,j,k);
+                        }
+                    });
+                }
+
                 if (SmnSmn_a) {
                     ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
                     {
@@ -583,6 +663,11 @@ void erf_make_tau_terms (int level, int nrk,
                                                         s11,s22,s33,
                                                         s12,s13,s23);
                     });
+                    if (l_log_shear) {
+                        log_shear::correct_box(bx, domain, SmnSmn_a, u, v, s13, s23,
+                                               walldist->const_array(mfi),
+                                               z0_log_shear->const_array(mfi), z_nd);
+                    }
                 }
 
                 // *****************************************************************************
@@ -595,12 +680,12 @@ void erf_make_tau_terms (int level, int nrk,
                 tbxxy.grow(IntVect(-1,-1,0));
                 tbxxz.grow(IntVect(-1,-1,0));
                 tbxyz.grow(IntVect(-1,-1,0));
-                if (tbxxy.smallEnd(2) > domlo_z) {
+                if (periodic_z || tbxxy.smallEnd(2) > domlo_z) {
                     tbxxy.growLo(2,-1);
                     tbxxz.growLo(2,-1);
                     tbxyz.growLo(2,-1);
                 }
-                if (tbxxy.bigEnd(2) < domhi_z) {
+                if (periodic_z || tbxxy.bigEnd(2) < domhi_z) {
                     tbxxy.growHi(2,-1);
                     tbxxz.growHi(2,-1);
                     tbxyz.growHi(2,-1);
@@ -613,7 +698,7 @@ void erf_make_tau_terms (int level, int nrk,
                                                 s11, s22, s33,
                                                 s12, s13, s23,
                                                 er_arr,
-                                                s13_corr, s23_corr, s33_corr);
+                                                s13_corr, s23_corr);
                     } else {
                         ComputeStressConsVisc_EB(bxcc, tbxxy, tbxxz, tbxyz, mu_eff,
                                                 cell_data,
@@ -621,7 +706,7 @@ void erf_make_tau_terms (int level, int nrk,
                                                 s12, s13, s23,
                                                 er_arr,
                                                 vfrac,
-                                                s13_corr, s23_corr, s33_corr);
+                                                s13_corr, s23_corr);
                     }
                 } else {
                     if (solverChoice.terrain_type != TerrainType::EB) {
@@ -630,7 +715,7 @@ void erf_make_tau_terms (int level, int nrk,
                                             s11, s22, s33,
                                             s12, s13, s23,
                                             er_arr,
-                                            s13_corr, s23_corr, s33_corr);
+                                            s13_corr, s23_corr);
                     } else {
                         ComputeStressVarVisc_EB(bxcc, tbxxy, tbxxz, tbxyz, mu_eff, mu_turb,
                                             cell_data,
@@ -638,7 +723,7 @@ void erf_make_tau_terms (int level, int nrk,
                                             s12, s13, s23,
                                             er_arr,
                                             vfrac,
-                                            s13_corr, s23_corr, s33_corr);
+                                            s13_corr, s23_corr);
                     }
                 }
 
@@ -655,7 +740,6 @@ void erf_make_tau_terms (int level, int nrk,
                     tau11(i,j,k) = s11(i,j,k);
                     tau22(i,j,k) = s22(i,j,k);
                     tau33(i,j,k) = s33(i,j,k);
-                    if (tau33_corr) tau33_corr(i,j,k) = s33_corr(i,j,k);
                 });
                 ParallelFor(tbxxy, tbxxz, tbxyz,
                 [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
@@ -669,6 +753,29 @@ void erf_make_tau_terms (int level, int nrk,
                     tau23(i,j,k) = s23(i,j,k);
                     if (tau23_corr) tau23_corr(i,j,k) = s23_corr(i,j,k);
                 });
+
+                // Fraction-stress immersed wall law: no resolved flux through the wall face,
+                // the wall stress is a source in the wall cell (ERF_ImmersedWallCell.H)
+                if (ib_wall_face13 && ib_wall_face23) {
+                    auto const m13 = ib_wall_face13->const_array(mfi);
+                    auto const m23 = ib_wall_face23->const_array(mfi);
+                    const Box xz = tbxxz & ib_wall_face13->fabbox(mfi.index());
+                    const Box yz = tbxyz & ib_wall_face23->fabbox(mfi.index());
+                    ParallelFor(xz, yz,
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        // the strain carries the spacing factor already: only close the wall face
+                        if (m13(i,j,k) == zero) {
+                            tau13(i,j,k) = zero;
+                            if (tau13_corr) tau13_corr(i,j,k) = zero;
+                        }
+                    },
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        if (m23(i,j,k) == zero) {
+                            tau23(i,j,k) = zero;
+                            if (tau23_corr) tau23_corr(i,j,k) = zero;
+                        }
+                    });
+                }
                 } // end profile
             } // no terrain
         } // MFIter

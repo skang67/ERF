@@ -1,25 +1,77 @@
 name: Linux GCC
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [development]
+    paths:
+      - '**'
+      - '!Build/spack/**'
+      - '!Docs/**'
+      - '!paper/**'
+      - '!**.md'
+      - '!**.rst'
+      - '!license.txt'
+      - '!.github/workflows/**'
+      - '.github/workflows/gcc.yml'
+      - '.github/actions/**'
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '**'
+      - '!Build/spack/**'
+      - '!Docs/**'
+      - '!paper/**'
+      - '!**.md'
+      - '!**.rst'
+      - '!license.txt'
+      - '!.github/workflows/**'
+      - '.github/workflows/gcc.yml'
+      - '.github/actions/**'
+  workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Development pushes finish the active run and keep only the newest pending commit.
+# PR cancellation and commit-specific manual groups stay unchanged.
 concurrency:
-  group: ${{ github.ref }}-${{ github.head_ref }}-linux-gcc
-  cancel-in-progress: true
+  group: ${{ github.event.pull_request.number || github.ref }}-${{ github.head_ref || (github.event_name == 'push' && 'latest') || github.sha }}-linux-gcc
+  cancel-in-progress: ${{ github.ref != 'refs/heads/development' }}
 
 jobs:
   library:
-    name: GNU@9.3 C++17 Release - Particles ${{matrix.particles}}
+    name: GNU@9.3 C++17 - Mesh ${{matrix.mesh_precision}} Particles ${{matrix.particles}} ${{matrix.particles_precision}}
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
     # env: {CXXFLAGS: "-fno-operator-names -Werror -Wall -Wextra -Wpedantic -Wnull-dereference -Wfloat-conversion -Wshadow -Woverloaded-virtual"}
+    env:
+      CCACHE_TRUNK_KEY: ubuntu-22.04-x64-gcc-openmpi-${{ matrix.mesh_precision }}-particles-${{ matrix.particles }}
     strategy:
+      fail-fast: false
       matrix:
         particles: [OFF, ON]
+        particles_precision: [DOUBLE, SINGLE]
+        mesh_precision: [DOUBLE, SINGLE]
+        exclude:
+          # Only matching mesh/particle precisions are tested, i.e. DOUBLE mesh
+          # with DOUBLE particles and SINGLE mesh with SINGLE particles.
+          - mesh_precision: DOUBLE
+            particles_precision: SINGLE
+          - mesh_precision: SINGLE
+            particles_precision: DOUBLE
+          # SINGLE precision is only exercised in the particle-enabled build.
+          - mesh_precision: SINGLE
+            particles: OFF
 
     steps:
 
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: true
+        persist-credentials: false
 
     - name: Install Dependencies
       run: Submodules/AMReX/.github/workflows/dependencies/dependencies.sh
@@ -27,52 +79,306 @@ jobs:
     - name: Install CCache
       run: Submodules/AMReX/.github/workflows/dependencies/dependencies_ccache.sh
 
-    - name: Set Up Cache
-      uses: actions/cache@v4
+    # GHCR trunk per configuration.
+    - name: Restore Cache
+      uses: ./.github/actions/ccache-trunk
       with:
+        mode: restore
+        key: ${{ env.CCACHE_TRUNK_KEY }}
         path: ~/.cache/ccache
-        key: ccache-${{ github.workflow }}-${{ github.job }}-git-${{ github.sha }}
-        restore-keys: |
-             ccache-${{ github.workflow }}-${{ github.job }}-git-
+        token: ${{ secrets.GITHUB_TOKEN }}
 
+    # The SINGLE leg also builds the SDM ML-uphys diagnostics; it runs no gold-file tests,
+    # only the focused SINGLE steps below.
     - name: Configure Project and Generate Build System
       run: |
         cmake \
           -B${{runner.workspace}}/ERF/build \
           -DCMAKE_INSTALL_PREFIX:PATH=${{runner.workspace}}/ERF/install \
-          -DCMAKE_BUILD_TYPE:STRING=Debug \
+          -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
+          -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
+          -DAMReX_ASSERTIONS:BOOL=ON \
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
           -DERF_DIM:STRING=3 \
           -DERF_ENABLE_MPI:BOOL=ON \
+          -DERF_PARALLEL_TEST_ALLOW_OVERSUBSCRIBE:BOOL=ON \
+          '-DERF_PARALLEL_TEST_NRANKS:STRING=1;2;4' \
           -DERF_ENABLE_PARTICLES:BOOL=${{matrix.particles}} \
+          -DERF_PRECISION:STRING=${{matrix.mesh_precision}} \
+          -DERF_PARTICLES_PRECISION:STRING=${{matrix.particles_precision}} \
+          -DERF_ENABLE_ML_UPHYS_DIAGNOSTICS:BOOL=${{ matrix.mesh_precision == 'SINGLE' && 'ON' || 'OFF' }} \
           -DERF_ENABLE_TESTS:BOOL=ON \
           -DERF_ENABLE_ALL_WARNINGS:BOOL=ON \
           -DERF_ENABLE_FCOMPARE:BOOL=ON \
+          -DERF_TEST_SDM_SMOKE_GATED:BOOL=ON \
           ${{github.workspace}};
 
     - name: Compile and Link
+      shell: bash
       run: |
         export CCACHE_COMPRESS=1
         export CCACHE_COMPRESSLEVEL=10
-        export CCACHE_MAXSIZE=300M
         ccache -z
+        build_start=$(date +%s)
 
         cmake --build ${{runner.workspace}}/ERF/build --parallel 2 --verbose \
         2>&1 | tee -a ${{runner.workspace}}/build-output.txt;
 
-        ccache -s
+        echo '```' >> "$GITHUB_STEP_SUMMARY"
+        # Keep only what this build used: ccache touches an object on every hit, so
+        # anything older than the build is stale. Without this the cache fills with
+        # objects from superseded commits, hits its cap, and evicts live objects.
+        ccache --evict-older-than "$(( $(date +%s) - build_start + 120 ))s"
+        ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
+        echo '```' >> "$GITHUB_STEP_SUMMARY"
         du -hs ~/.cache/ccache
+
+    - name: Save Cache
+      if: always() && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+      uses: ./.github/actions/ccache-trunk
+      with:
+        mode: save
+        key: ${{ env.CCACHE_TRUNK_KEY }}
+        path: ~/.cache/ccache
+        token: ${{ secrets.GITHUB_TOKEN }}
+
 
     - name: Report
       run: |
-        grep -Ei "warning:|error:" ${{runner.workspace}}/build-output.txt \
-          | grep -Ev "Submodules/amrex" | grep -Ev "lto-wrapper: warning:" | sort | uniq \
+        build_log="${{runner.workspace}}/build-output.txt"
+        if [ ! -f "$build_log" ] || [ ! -r "$build_log" ]; then
+          echo "::error::Missing or unreadable build log: $build_log"
+          exit 1
+        fi
+        grep -Ei "warning:|error:" "$build_log" \
+          | grep -Ev "Submodules/(amrex|AMReX|googletest)" | grep -Ev "lto-wrapper: warning:" | sort | uniq \
           | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > ${{runner.workspace}}/build-output-warnings.txt
         cat ${{runner.workspace}}/build-output-warnings.txt
-        export return=$(tail -n 1 ${{runner.workspace}}/build-output-warnings.txt | awk '{print $2}')
-        exit ${return}
+        return=$(tail -n 1 ${{runner.workspace}}/build-output-warnings.txt | awk '{print $2}')
+        test "${return}" -eq 0
 
-    - name: CMake Tests # see file ERF/Tests/CTestList.cmake
+    - name: Check Unit Test Registration
+      if: matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE'
       run: |
-        ctest -L regression -VV
+        Tests/Unit/erf_unit_tests --gtest_list_tests | tee ${{runner.workspace}}/unit-test-list.txt
+        grep -Eq '^[A-Za-z0-9_].*\.$' ${{runner.workspace}}/unit-test-list.txt
       working-directory: ${{runner.workspace}}/ERF/build
+
+    - name: Run Serial Unit Tests
+      if: matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE'
+      run: |
+        ctest -L unit -j 4 --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    - name: Run SBM Integration Tests
+      if: matrix.particles == 'OFF' && matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE'
+      run: |
+        ctest -L sbm --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    - name: Run Auxiliary, Immersed Forcing, and Cloud Optics Integration Tests
+      if: matrix.particles == 'OFF' && matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE'
+      run: |
+        ctest -L auxiliary --output-on-failure --no-tests=error
+        ctest -L '^(immersed-forcing|cloud_optics)$' --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # Keep the existing DOUBLE unit/regression coverage and add focused SINGLE
+    # SHOC and SBM remapping runtime checks without repeating the full unit
+    # suite in the SINGLE build.
+    - name: Run SINGLE SHOC Tests
+      if: matrix.mesh_precision == 'SINGLE' && matrix.particles == 'ON' && matrix.particles_precision == 'SINGLE'
+      run: |
+        ctest -L shoc --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    - name: Run SINGLE SBM Contract Tests
+      if: matrix.mesh_precision == 'SINGLE' && matrix.particles == 'ON' && matrix.particles_precision == 'SINGLE'
+      run: |
+        ctest -R '^(SBMRemapping|SBMFoundation)\.' -j 4 \
+              --output-on-failure \
+              --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # The SW two-stream layer kernels near conservative scattering (#5491) and near the
+    # singularity k mu0 = 1 (#5601), where single precision lost the most accuracy.
+    - name: Run SINGLE SW Two-Stream Kernel Tests
+      if: matrix.mesh_precision == 'SINGLE' && matrix.particles == 'ON' && matrix.particles_precision == 'SINGLE'
+      run: |
+        ctest -R '^(RRTMGPSWTwoStream\.|TwoStreamSWKernels\.(Conservative|DirectBeamIsAccurate))' -j 4 \
+              --output-on-failure \
+              --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # The radiation and force-restore unit tests, whose tolerances follow the precision (#5605).
+    # Only the gtest suites (Suite.Test): the TwoStream_* decks are regression tests whose
+    # checkers compare to double-precision tolerances.
+    - name: Run SINGLE Radiation Unit Tests
+      if: matrix.mesh_precision == 'SINGLE' && matrix.particles == 'ON' && matrix.particles_precision == 'SINGLE'
+      run: |
+        ctest -R '^(TwoStream[A-Za-z0-9]*\.|RadiationSimple\.|ForceRestore[A-Za-z0-9]*\.)' -j 4 \
+              --output-on-failure \
+              --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # The SDM diagnostics restart check, in the leg that builds the ML-uphys diagnostics.
+    - name: Run SINGLE SDM Diagnostics Test
+      if: matrix.mesh_precision == 'SINGLE' && matrix.particles == 'ON' && matrix.particles_precision == 'SINGLE'
+      run: |
+        ctest -R '^SDM_DiagnosticsRestart$' --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # One step of a deck with buildings, for its EB build in single precision (#5006).
+    - name: Run SINGLE EB Build Tests
+      if: matrix.mesh_precision == 'SINGLE' && matrix.particles == 'ON' && matrix.particles_precision == 'SINGLE'
+      run: |
+        ctest -L eb_build --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    - name: Run Parallel Tests
+      if: matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE'
+      run: |
+        ctest -L parallel --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    - name: CMake Regression Tests # see file ERF/Tests/CTestList.cmake
+      if: matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE' && (github.event_name != 'pull_request' || matrix.particles == 'ON')
+      run: |
+        # CTest accounts for each test's MPI ranks through its PROCESSORS property.
+        ctest -L regression --parallel "$(nproc)" -VV
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # The SDM cases whose gold files live in the machine-specific repository are
+    # run to completion here instead. This build enables assertions, so an out of
+    # bounds access or a failed invariant is caught even without a gold file.
+    - name: SDM Smoke Tests
+      # The smoke cases are only registered when particles are built in, so this
+      # step has nothing to run (and --no-tests=error would fail) without them.
+      if: matrix.particles == 'ON' && matrix.particles_precision == 'DOUBLE' && matrix.mesh_precision == 'DOUBLE'
+      run: |
+        ctest -L smoke --output-on-failure --no-tests=error
+      working-directory: ${{runner.workspace}}/ERF/build
+
+    # A test that dies on a signal (for example SIGILL from amrex.fpe_trap_invalid)
+    # writes Backtrace.<rank> into its run directory; the log only says "See
+    # Backtrace.0 file for details", so keep those files when a step has failed.
+    - name: Upload backtraces from failed tests
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: backtraces-gcc-mesh-${{matrix.mesh_precision}}-particles-${{matrix.particles}}-${{matrix.particles_precision}}
+        path: |
+          ${{runner.workspace}}/ERF/build/Testing/Temporary/LastTest.log
+          ${{runner.workspace}}/ERF/build/Testing/Temporary/LastTestsFailed.log
+          ${{runner.workspace}}/ERF/build/Tests/**/Backtrace.*
+        if-no-files-found: ignore
+        retention-days: 14
+        overwrite: true
+
+  gnumake:
+    name: GNU Make - Mesh DOUBLE Particles OFF DOUBLE
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CCACHE_TRUNK_KEY: ubuntu-22.04-x64-gcc-openmpi-gnumake-double-base-structure
+      CCACHE_DIR: /home/runner/.cache/ccache-gnumake
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      # Include the Open MPI wrapper's effective compiler and compile flags.
+      CCACHE_COMPILERCHECK: '%compiler% --version; %compiler% --showme:version; %compiler% --showme:command; %compiler% --showme:compile'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '10'
+    steps:
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        submodules: true
+        persist-credentials: false
+
+    - name: Install Dependencies
+      run: Submodules/AMReX/.github/workflows/dependencies/dependencies.sh
+
+    - name: Install CCache
+      run: Submodules/AMReX/.github/workflows/dependencies/dependencies_ccache.sh
+
+    - name: Restore Cache
+      uses: ./.github/actions/ccache-trunk
+      with:
+        mode: restore
+        key: ${{ env.CCACHE_TRUNK_KEY }}
+        path: ${{ env.CCACHE_DIR }}
+        token: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Initialize compiler cache statistics
+      run: |
+        ccache -z
+        echo "GNUMAKE_BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
+
+    - name: GNUmake Compile and Link
+      id: gnumake-base
+      run: |
+        make -C Exec -j2 USE_CCACHE=TRUE USE_NETCDF=FALSE USE_PARTICLES=FALSE
+
+    - name: GNUmake Compile and Link with an out-of-tree structure model
+      id: gnumake-structure
+      shell: bash
+      run: |
+        mkdir -p ${{runner.temp}}/structure_build
+        cd ${{runner.temp}}/structure_build
+        printf 'ERF_HOME = %s\nSTRUCTURE_HOME = %s/Tests/StructureModelExample\nUSE_MOVING_BODIES = TRUE\nUSE_MPI = TRUE\nUSE_NETCDF = FALSE\nCOMP = gnu\nDIM = 3\ninclude $(ERF_HOME)/Exec/Make.ERF\n' \
+          "${{github.workspace}}" "${{github.workspace}}" > GNUmakefile
+        cp ${{github.workspace}}/Exec/ERF_Prob.cpp ${{github.workspace}}/Exec/ERF_Prob.H ${{github.workspace}}/Exec/Make.package .
+        make -j2 USE_CCACHE=TRUE
+        cp ${{github.workspace}}/Tests/StructureModelExample/inputs_structure_example .
+        mpiexec -n 2 ./ERF3d.gnu*.ex inputs_structure_example max_step=8 erf.check_int=-1 | tee run.log
+        grep -q "structure_example_fx" plt00008/Header
+
+    - name: Prune and report compiler cache
+      if: always() && env.GNUMAKE_BUILD_START != ''
+      run: |
+        # Preserve the other configuration's entries if a build did not complete.
+        if [[ "${{ steps.gnumake-base.outcome }}" == success && "${{ steps.gnumake-structure.outcome }}" == success ]]; then
+          ccache --evict-older-than "$(( $(date +%s) - GNUMAKE_BUILD_START + 120 ))s"
+        else
+          echo 'Skipping cache pruning because both builds did not succeed.'
+        fi
+        echo '```' >> "$GITHUB_STEP_SUMMARY"
+        ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
+        echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Save Cache
+      if: >-
+        ${{ success() && github.event_name != 'pull_request' &&
+            github.ref_name == github.event.repository.default_branch &&
+            steps.gnumake-base.outcome == 'success' &&
+            steps.gnumake-structure.outcome == 'success' }}
+      uses: ./.github/actions/ccache-trunk
+      with:
+        mode: save
+        key: ${{ env.CCACHE_TRUNK_KEY }}
+        path: ${{ env.CCACHE_DIR }}
+        token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Single stable required status check. Branch protection previously pinned the
+  # individual matrix job names ("GNU@9.3 C++17 Release - Particles OFF"), which silently
+  # stopped matching when the matrix gained its Mesh/precision axes -- leaving every PR
+  # waiting forever on a context that could never report. Requiring only this job means
+  # the matrix can be reshaped without touching branch protection again.
+  ci-required:
+    name: ci-required
+    if: ${{ !cancelled() }}
+    needs: [library]
+    permissions: {}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Check build matrix result
+        run: |
+          result="${{ needs.library.result }}"
+          echo "Linux GCC matrix result: ${result}"
+          # 'skipped' is legitimate (path filters); anything other than that or
+          # 'success' means the matrix did not pass.
+          [[ "${result}" == "success" || "${result}" == "skipped" ]] || exit 1

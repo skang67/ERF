@@ -46,6 +46,22 @@ and slip wall on the low and high :math:`y`-faces, and
 Note that no keyword is needed for a periodic boundary, here only the
 specification in ``geometry.is_periodic`` is needed.
 
+A domain may also be periodic in :math:`z` (``geometry.is_periodic = 1 1 1``), for example for
+homogeneous isotropic turbulence.  The vertical momentum, the stresses, the pressure gradient and
+the projection treat the bottom and top :math:`z`-faces as periodic on a flat mesh with uniform
+:math:`\Delta z` (``erf.terrain_type = None``, no grid stretching) without immersed buildings,
+in an anelastic run (``erf.compressibility_type = Anelastic``) or a fully compressible one
+advanced without acoustic substeps (``erf.timestepping_type = RK3_NoSubstepping``).  On such a
+mesh a fully compressible run that is periodic in :math:`z` must use ``RK3_NoSubstepping``: the
+acoustic substeps' implicit vertical solve cannot be periodic, and the run stops at startup
+otherwise.  Any other run that is periodic in :math:`z` (with terrain, a stretched mesh,
+immersed buildings, or pseudo-incompressible) still holds the vertical velocity on the bottom and
+top faces at its initial value, as at a wall.
+
+A domain that is periodic in :math:`z` must not use gravity (``erf.use_gravity = false``): the
+hydrostatic base state falls with height and cannot be periodic, so the run stops at startup
+otherwise.
+
 Each of these types of physical boundary condition has a mapping to a mathematical boundary condition
 for each type; this is summarized in the table below.
 
@@ -54,35 +70,48 @@ for each type; this is summarized in the table below.
 ERF provides the ability to specify a variety of boundary conditions (BCs) in the inputs file.
 We use the following options preceded by ``xlo``, ``xhi``, ``ylo``, ``yhi``, ``zlo``, and ``zhi``:
 
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| Type          | Normal vel   | Tangential vel | Density        | Theta                    | Scalar        |
-+===============+==============+================+================+==========================+===============+
-| inflow        | ext_dir      | ext_dir        | ext_dir        | ext_dir                  | ext_dir       |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| outflow       | foextrap     | foextrap       | foextrap       | foextrap                 | foextrap      |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| inflowoutflow | ext_dir if   | ext_dir if     | ext_dir if     | ext_dir if               | ext_dir if    |
-|               | inflowing;   | inflowing;     | inflowing;     | inflowing;               | inflowing;    |
-|               | otherwise    | otherwise      | otherwise      | otherwise                | otherwise     |
-|               | foextrap     | foextrap       | foextrap       | foextrap                 | foextrap      |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| slipwall      | ext_dir      | foextrap       | foextrap       | ext_dir/foextrap/neumann | foextrap      |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| noslipwall    | ext_dir      | ext_dir        | foextrap       | ext_dir/foextrap/neumann | foextrap      |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| symmetry      | reflect_odd  | reflect_even   | reflect_even   | reflect_even             | reflect_even  |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
-| surface_layer | ext_dir      | hoextrap       | hoextrap       | hoextrap                 | hoextrap      |
-+---------------+--------------+----------------+----------------+--------------------------+---------------+
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| Type            | Normal vel     | Tangential vel   | Density                      | Theta                                       | Scalar          |
++=================+================+==================+==============================+=============================================+=================+
+| inflow          | ext_dir        | ext_dir          | ext_dir                      | ext_dir                                     | ext_dir         |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| outflow         | foextrap       | foextrap         | foextrap                     | foextrap                                    | foextrap        |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| inflowoutflow   | ext_dir if     | ext_dir if       | ext_dir if                   | ext_dir if                                  | ext_dir if      |
+|                 | inflowing;     | inflowing;       | inflowing;                   | inflowing;                                  | inflowing;      |
+|                 | otherwise      | otherwise        | otherwise                    | otherwise                                   | otherwise       |
+|                 | foextrap       | foextrap         | foextrap                     | foextrap                                    | foextrap        |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| slipwall        | ext_dir        | foextrap         | ext_dir / foextrap / neumann | ext_dir / ext_dir_prim / foextrap / neumann | foextrap        |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| noslipwall      | ext_dir        | ext_dir          | ext_dir / foextrap           | ext_dir / ext_dir_prim / foextrap / neumann | foextrap        |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| symmetry        | reflect_odd    | reflect_even     | reflect_even                 | reflect_even                                | reflect_even    |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
+| surface_layer   | ext_dir        | hoextrap         | hoextrap                     | hoextrap                                    | hoextrap        |
++-----------------+----------------+------------------+------------------------------+---------------------------------------------+-----------------+
 
 Here ``ext_dir``, ``foextrap``, and ``reflect_even`` refer to AMReX keywords.   The ``ext_dir`` type
 refers to an "external Dirichlet" boundary, which means the values must be specified by the user.
 The ``foextrap`` type refers to "first order extrapolation" which sets all the ghost values to the
 same value in the last valid cell/face. By contrast, ``hoextrap``, or "higher order extrapolation",
-does a linear extrapolation from the two nearest valid values. The ``neumann`` condition
-is an ERF-specific boundary type that allows a user to specify a variable gradient. Currently, the
-``neumann`` BC is only supported for theta to allow for weak capping inversion
-(:math:`\partial \theta / \partial z`) at the top domain. The ``surface_layer`` condition is an ERF-specific
+does a linear extrapolation from the two nearest valid values. The ``neumann`` condition is an
+ERF-specific boundary type for a specified variable gradient. It is supported for theta on
+``slipwall`` and ``noslipwall`` faces and for density on compressible ``slipwall`` faces.
+On a terrain-fitted mesh, a scalar with ``foextrap`` at the bottom or top of the domain diffuses
+nothing through that face: the condition is taken as zero flux along the face normal, which on
+sloping terrain is not the same as a zero vertical gradient.
+On a terrain-fitted mesh with terrain that slopes at a lateral face that extrapolates the state
+-- ``outflow``, ``open``, ``ho_outflow``, and ``inflow_outflow`` where the flow leaves
+(``xlo.type = "Outflow"``, ``xhi.type = "HO_Outflow"``, and so on) -- the ghost cells sit at a
+different height than the cells they are filled from. There the base state of the ghost cells is
+rebuilt at their own height, and the conserved state is extrapolated as a perturbation from it:
+the ghost density is the base density plus the density perturbation of the cells inside, and
+every other conserved variable takes the mixing ratio of the cells inside (for theta and the
+vapor, as a perturbation from theta_0 and qv_0), extrapolated as the face extrapolates: at zero
+order, or linearly on an ``ho_outflow`` face. An atmosphere at rest in hydrostatic balance then
+stays at rest, and a uniform scalar stays uniform. The
+``surface_layer`` condition is an ERF-specific
 boundary type that employs the above set of boundary conditions but also directly specifies the
 subgrid scale diffusive fluxes; see :ref:`sec:surface_layer` for more information.
 
@@ -102,6 +131,32 @@ xlo.velocity = 1. 0. 0. sets all three componentns the inflow velocity,
 xlo.density       = 1. sets the inflow density,
 xlo.theta         = 300. sets the inflow potential temperature,
 xlo.scalar        = 2. sets the inflow value of the advected scalar
+
+In a compressible run the face values of theta, scalar, qv, qc and KE are made conserved with
+``<face>.density``, and every conserved variable the face does not give enters with the value 0.
+Without ``<face>.density`` the face takes all its conserved variables from the interior, except a
+primitive theta from a ``dirichlet_file`` (see below), which is applied without it.
+
+In an anelastic or pseudo-incompressible run ``<face>.density`` must be omitted on every face
+(ERF stops if it is given), and ERF sets the inflow density itself:
+
+- In an anelastic run it is the density of the first interior cell at the same height, which is
+  the base-state density :math:`\rho_0(z)`, since the density is held at the base state.
+- In a pseudo-incompressible run, on a lateral face that gives a primitive theta
+  (``<face>.theta``, or a ``dirichlet_file`` read as primitive theta) and no ``inflow_profile``,
+  it is :math:`(\rho\theta)_{\rm interior} / \theta_{\rm in}`. The pseudo-incompressible
+  constraint holds :math:`\rho\theta` at :math:`\rho_0\theta_0`, so this is the density that
+  matches the inflow theta, and :math:`\rho\theta` enters as :math:`\rho_0\theta_0 u`. The
+  momentum on the face is formed with this density too. A face that gives no theta takes the
+  density of the first interior cell.
+
+Each of ``<face>.theta``, ``scalar``, ``qv``, ``qc`` and ``KE`` that is given is multiplied by
+this density, on ``inflow`` and ``inflow_outflow`` faces alike.
+A face that gives any of them brings in 0 of every other conserved variable, as a compressible
+face with ``<face>.density`` does, except theta: a face that does not give ``<face>.theta`` takes
+it from the interior. A face that gives none of them takes them all from the interior.
+
+``inflow_outflow`` is supported on x and y faces only; ERF stops if a z face has it.
 
 Non-reflecting inflow
 ^^^^^^^^^^^^^^^^^^^^^
@@ -132,6 +187,12 @@ the inputs below; note, that if the inflow file contains ``{z  u  v  w  theta}``
 below example should be modified to ``not`` include ``xlo.theta = <val>``.
 If ``theta`` is provided, it is by default the primitive variable, not the conserved quantity
 rho*theta. To specify rho*theta instead, ``xlo.read_prim_theta = false`` should be set.
+A primitive ``theta`` is converted to rho*theta with the density the face prescribes
+(``xlo.density``), or with the first interior cell's density when no density is given, on
+``inflow`` and ``inflow_outflow`` faces alike, so the inflow potential temperature the
+scheme sees is the file's value whatever the density ratio between the inflow and the
+interior. The file's theta applies only to the face that names the file; other inflow
+faces use their own ``theta``.
 
 ::
 
@@ -141,11 +202,129 @@ rho*theta. To specify rho*theta instead, ``xlo.read_prim_theta = false`` should 
     xlo.theta               =   300.
     xlo.scalar              =   2.
 
-The ``slipwall`` and ``noslipwall`` types have options for adiabatic vs Dirichlet boundary conditions.
-If a value for theta is given for a face with type ``slipwall`` or ``noslipwall`` then the boundary
-condition for theta is assumed to be "ext_dir", i.e. theta is specified on the boundary.
-If no value is specified then the wall is assumed to be adiabiatc, i.e. there is no temperature
-flux at the boundary.  This is enforced with the "foextrap" designation.
+.. _sec:inflow-profiles:
+
+Terrain-following inflow profiles
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+On a terrain-fitted mesh the ground along an inflow face need not be level.
+``<face>.inflow_profile`` imposes a vertical profile of the wind, and of theta
+and tke where given, as a function of the height above the local ground: every
+boundary cell takes the profile at its own height above the terrain beneath it.
+Theta and tke are taken at the height of the face point of their cell row, since the
+ghost cell holds the value on the face (the diffusion at an open face takes it as the
+face value); the normal velocity is set on the face itself.
+The inflow therefore follows the terrain along the face and the terrain stays on
+the boundary, as WindNinja's inlets do; ``dirichlet_file`` instead holds one
+value per grid level along the whole face, at the heights of the flat grid, and
+ERF stops if the terrain moves the face's levels off those heights. The option applies to ``inflow`` and
+``inflow_outflow`` faces; on an ``inflow_outflow`` face only the cells where the
+flow enters take the profile. Density is ``<face>.density`` when that is given
+and is otherwise extrapolated from the interior; theta and tke are converted to
+conserved form with that density. The vertical velocity keeps its boundary value.
+
+``<face>.inflow_profile = log_law`` tabulates the neutral log law
+
+.. math::
+
+   u(z) = \frac{u_*}{\kappa} \ln\frac{z + z_0}{z_0}, \qquad
+   u_* = \frac{\kappa\, U}{\ln\left((z_{ref} + z_0)/z_0\right)},
+
+with :math:`z` the height above the ground, and prescribes tke
+:math:`= u_*^2/C_{\mu 0}^2` at the ground (the value ``erf.dirichlet_k`` holds in
+the first cell), tapering linearly to zero at ``tke_zscale`` :math:`u_*` with the
+floor used by ``erf.init_tke_from_ustar``. All inflow faces with ``log_law``
+share these parameters:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Parameter
+     - Description
+     - Default
+   * - ``inflow_log_law.speed``
+     - wind speed :math:`U` at ``height`` [m/s]
+     - required
+   * - ``inflow_log_law.height``
+     - reference height :math:`z_{ref}` above the ground [m]
+     - 10
+   * - ``inflow_log_law.direction``
+     - direction the wind blows from [degrees, meteorological]
+     - 270
+   * - ``inflow_log_law.z0``
+     - roughness length [m]
+     - ``erf.most.z0``, else 0.1
+   * - ``inflow_log_law.max_speed``
+     - cap on the speed [m/s]; zero or negative means none
+     - none
+   * - ``inflow_log_law.tke_zscale``
+     - depth of the tke taper in units of :math:`u_*` [s]
+     - 700
+
+``<face>.inflow_profile = file`` reads ``<face>.inflow_profile_file``, a table
+in the layout of kynema-sgf's ``TabulatedProfile``: one row per height above the
+ground, heights strictly increasing. A comment line whose first word is ``z``
+names the columns (``z u v w T tke`` in any order; ``theta`` and ``k`` are
+accepted for ``T`` and ``tke``); other comment lines are ignored. Without such a
+header, four columns are ``z u v T`` and five are ``z u v T tke``. A ``w``
+column is read and not used. Theta and tke are prescribed only when their
+columns are present; otherwise they are extrapolated from the interior.
+
+::
+
+    xlo.type                 = "Inflow"
+    xlo.inflow_profile       = "log_law"
+    inflow_log_law.speed     = 20.0     # m/s at 10 m above the ground
+    inflow_log_law.direction = 285.0    # the wind blows from 285 degrees
+    inflow_log_law.max_speed = 35.0
+
+    yhi.type                 = "Inflow"
+    yhi.inflow_profile       = "file"
+    yhi.inflow_profile_file  = "profile.txt"
+
+To start the interior consistently, ``erf.input_sounding_wind_above_ground = true``
+interpolates the input sounding's winds at the height above the local ground, and
+``erf.input_sounding_theta_above_ground = true`` does the same for theta, which a
+profile file with a ``T`` column also applies above the ground: a capping inversion
+then follows the terrain in the interior as it does on the inflow faces. The
+pressure keeps the sounding's value at the physical height, the density follows
+from it, and each column is rebalanced hydrostatically with the shifted theta.
+Both flags default to false. On a terrain-fitted mesh started from an input
+sounding, ERF prints a warning at start-up when an inflow profile is set and the
+wind flag is off, or when the profile has a ``T`` column and the theta flag is off.
+``Exec/CanonicalTests/Canonical_RANS/Terrain_Inflow_Profile`` exercises the
+option over a raised plateau, an inclined and a declining slope, and a ridge
+across the inflow face, and the theta flag with a capping inversion over the
+incline.
+
+Scalar values at solid walls
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Solid-wall scalar inputs are independent on each physical face. A value or
+gradient is interpreted using the density policy on that same face; inputs on
+one face do not change another face. Presence is explicit, so a numerical zero
+is a valid input. Fixed wall values are specified at the physical wall face,
+including for cell-centered state data.
+
+For both ``slipwall`` and ``noslipwall`` faces, ``theta`` and ``theta_grad``
+are supported and are mutually exclusive. On ``noslipwall`` faces, primitive
+``qv`` is also supported; ``qv = 0.0`` requests an explicitly dry wall.
+Supported wall inputs are specified in primitive form. On compressible
+``slipwall`` and ``noslipwall`` faces, same-face ``density`` may
+be supplied so ERF stores the corresponding conserved value. ``density_grad``
+is supported only on compressible ``slipwall`` faces; supplying it on a
+``noslipwall`` face is an input error. Anelastic and pseudo-incompressible solid
+walls must omit both ``density`` and ``density_grad``: at an anelastic level the
+density is held at the base state, and a pseudo-incompressible level, which evolves
+the density as a compressible level does, does not support a wall density yet.
+
+For every supported variable, a fixed value and its corresponding gradient on
+the same face are mutually exclusive.
+
+When same-face density is omitted, a specified ``theta`` or ``qv`` remains a
+primitive wall value. Omitting both ``theta`` and ``theta_grad`` gives an
+adiabatic, extrapolated theta boundary. A specified gradient uses the
+coordinate direction of the face keyword.
 
 For example
 
@@ -183,27 +362,43 @@ Couette regression test example, in which we specify
     zlo.velocity    = 0.0 0.0 0.0
     zhi.velocity    = 2.0 0.0 0.0
 
+Density may be prescribed at a solid wall in the same two ways as potential
+temperature: ``<face>.density`` sets a Dirichlet value and ``<face>.density_grad``
+sets a Neumann gradient.  Only one of the two may be given on a face, and neither
+is accepted for an anelastic run, where the density is not a free variable, or (not yet)
+for a pseudo-incompressible run.
+
+For a ``noslipwall`` face in a simulation with an active moisture model, the
+water-vapor mixing ratio may likewise be prescribed with ``<face>.qv``.  It is
+not read for ``slipwall`` faces.
+
 We also note that in the case of a ``slipwall`` boundary condition in a simulation with non-zero
 viscosity specified, the "foextrap" boundary condition enforces zero strain at the wall.
-
-It is important to note that external Dirichlet boundary data should be specified
-as the value on the face of the cell bounding the domain, even for cell-centered
-state data.
 
 Real Domain BCs
 ----------------------
 
 When using real lateral boundary conditions, time-dependent observation data is read
-from a file. In ERF, the observation data is utilized to nudge the solution state towards
+from a file. In ERF, the observation (BDY) data is utilized to nudge the solution state towards
 the observation data in the interior of the domain. We explicitly note that the wall normal
-velocity on a domain boundary is **not** nudged toward the observation data but is computed
-from a zero normal gradient (outflow) condition that uses a one-sided difference on the domain
-interior. Therefore, a key difference between real domain BCs in ERF and WRF is that ERF allows
-the normal velocity at a domain wall to adjust, given the nudged adjacent velocities, while
-WRF imposes a Dirichlet condition; see the yellow region in Figure 8 below.
-The user may specify (in the inputs file) the total width of the interior boundary region with
-``erf.real_width = <Int>`` (yellow + blue). The real BCs are only imposed for
-:math:`\psi = \left\{ \theta; \; q_v; \; u; \; v \right\}`.
+velocity on a domain boundary are set to the observational data and the RHS for these points
+is assigned the BDY tendency. The user may specify (in the inputs file) the total
+width of the interior boundary region with ``erf.real_width = <Int>`` (yellow + blue).
+The real BCs are only imposed for :math:`\psi = \left\{ \theta; \; q_v; \; u; \; v \right\}`
+by default, and for :math:`\rho` as well with ``WRFInput`` boundaries (below).
+In the lateral ghost cells, the density when it is not read, the passive
+scalars and the turbulent kinetic energy are extrapolated from the interior with
+zero gradient, and the moisture components other than :math:`q_v`
+(cloud and precipitating hydrometeors) are set to zero; hydrometeors are
+neither read from ``wrfbdy`` nor nudged toward WRF values. For compressible ``WRFInput`` boundaries,
+``erf.use_wrf_bdy_density`` (true by default when level 0 is FullyCompressible,
+false otherwise) uses the converted WRF dry-air
+density as the target for ``rho``, ``rho*theta``, and ``rho*qv`` and relaxes
+``rho`` in the Davies zone. Pressure is still diagnosed from the ERF equation
+of state rather than directly nudged. This option is not supported for
+MetGrid-only boundaries, generic boundary-plane input, or anelastic or
+pseudo-incompressible runs (ERF stops if it is set to true when level 0 is not
+FullyCompressible).
 
 .. |wrfbdy| image:: figures/wrfbdy_BCs.png
            :width: 600
@@ -235,180 +430,25 @@ the temporal interpolation of the observational data, and :math:`\xi` is a linea
 that is 1 at the domain boundary and 0 at the edge of the nudge region.
 
 
-Inflow turbulence generation
-----------------------------
-
-ERF provides the capability to apply a perturbation zone at the inflow domain boundary to mechanically trip turbulence within the domain. The current version of the turbulence generation techniques allows for `x` and `y` (horizontal) direction perturbations. In Figure 2, as the bulk flow passes through the buoyant region, it becomes perturbed. This perturbation, combined with a short development fetch, quickly leads to the evolution of turbulence.
-
-.. |PBinflw| image:: figures/PBIllustration.png
-           :width: 600
-
-.. _fig:pb_fig:
-
-.. table:: Box perturbation method
-
-   +-----------------------------------------------------+
-   |                     |PBinflw|                       |
-   +-----------------------------------------------------+
-   |  Image taken from `DeLeon et al. (2018)`            |
-   +-----------------------------------------------------+
-
-Three different types of perturbation methods are currently available, ``source``, ``direct``, and ``CPM``.
-The first two methods uses the formulation introduced by `DeLeon et al. (2018)`_ and are referred to as the box perturbation method.
-The ``source`` option applies the perturbation amplitude range, :math:`\pm \Phi_{PB}`, to each cell within the perturbation box as a source term.
-Conversely, the ``direct`` option applies the calculated temperature difference directly onto the :math:`\rho \theta` field.
-With should note that while both methods effectively generates turbulence downstream, the ladder approach is more unstable and requires more fine tuning.
-The following describes the theory of the box perturbation method:
-
-.. _`DeLeon et al. (2018)`: https://doi.org/10.2514/1.J057245
-
-The perturbation update interval of the individual perturbation box is determined by,
-
-.. math::
-
-   \frac{t_p \langle U(z) \rangle_{PB}}{D_{PB}} = 1,
-
-The change in the perturbation amplitude is defined as,
-
-.. math::
-
-   {Ri}_{PB} = \frac{g \beta \Delta \overline{\phi} H_{PB}}{{\langle U(z) \rangle}^2_{PB}}.
-
-The current implementation supports lateral boundary perturbations, specified by ``erf.perturbation_direction``, where the six integer inputs represent the west, south, bottom, east, north, and top domain face perturbations, respectively. Note that while the top and bottom options are included, triggering either options will abort the program.
-
-In addition to the direction of perturbation, the flow perturbation method requires the dimensions of an individual box, specified through ``erf.perturbation_box_dim``, with three integer inputs representing :math:`{Nx}_{pb}`, :math:`{Ny}_{pb}`, and :math:`{Nz}_{pb}`, respectively. Following the guidance of `Ma and Senocak (2023)`_, the general rule of thumb is to use :math:`H_{PB} = 1/8 \delta` as the height of the perturbation box, where :math:`\delta` is the boundary layer height. The length of the box in the x-direction should be :math:`L_{PB} = 2H_{PB}`. Depending on the direction of the bulk flow, the width of the box in the y-direction should be defined as :math:`W_{PB} = L_{PB} \tan{(\theta_{inflow})}`. The current implementation only accepts integer entries. Therefore, considering the domain size and mesh resolution, the dimensions of a single box can be determined.
-
-.. _`Ma and Senocak (2023)`: https://link.springer.com/article/10.1007/s10546-023-00786-1
-
-Specification of the number of layers and the offset into the domain of the perturbation boxes can be made through ``erf.perturbation_layers`` and ``erf.perturbation_offset``, respectively. Below is an example of the required input tags to setup a simulation with an inflow perturbation simulation.
-
-::
-
-          erf.perturbation_type = "source"
-
-          erf.perturbation_direction = 1 0 0 0 0 0
-          erf.perturbation_box_dims = 8 8 4
-          erf.perturbation_layers = 3
-          erf.perturbation_offset = 5
-
-          erf.perturbation_nondimensional = 0.042
-          erf.perturbation_T_infinity = 300.0
-          #erf.perturbation_T_intensity = 0.1
-
-The ``erf.perturbation_T_intensity`` tag can be turned on or off by providing a value or commenting it out. When a value is provided (recommended 0.1-0.25 max), a pseudo-gravity value is used (solved from the Richardson formulation) to normalize the scales of the problem, and is represented as,
-
-.. math::
-   g = \frac{{Ri}_{PB} {\langle U(z) \rangle}^2_{PB}}{\beta \Delta \phi H_{pb}}.
-
-Using this pseudo-gravity value effectively negates the Richardson number formulation, and the temperature gradient becomes,
-
-.. math::
-   \Delta \phi = T_{i} T_{\infty},
-
-where :math:`T_{i}` is the temperature intensity, and :math:`T_{\infty}` is the background temperature.
-
-While this generates quick turbulence, it should be used as a sanity check rather than a runtime strategy for turbulence generation, therefore it is not recommended. Additionally, a net-zero energy enforcement is applied over the perturbation boxes to ensure that the synthetic method does not introduce excess energy into the system at each iteration. Below, we provide a detailed description of the two different types of perturbation methods currently existing within ERF.
-
-Examples are provided within ``Exec/RegTests/TurbulentInflow/`` to set up a turbulent open channel flow using inflow/outflow boundary conditions with the aforementioned turbulent inflow generation technique to trigger turbulence downstream.
-
-Source type forcing
--------------------
-By ignoring the advection and diffusion effects in the transport equation, the amplitude of the perturbation can be made through a proportionality ratio between the update time and change in the box temperature,
-
-.. math::
-
-   \Phi_{PB} \propto \frac{\Delta \overline{\phi}}{t_p}
-
-and the perturbation amplitude is then computed through,
-
-.. math::
-
-   \Phi_{PB} = \frac{Ri_{PB} {\langle U(z) \rangle}^2_{PB}}{g \beta D_{PB} H_{PB}}.
-
-``source`` type forcing can adopt the box perturbation method by having the following inputs list.
-
-::
-
-          erf.perturbation_type = "source"
-
-          erf.perturbation_direction = 1 0 0 0 0 0
-          erf.perturbation_box_dims = 8 8 4
-          erf.perturbation_layers = 3
-          erf.perturbation_offset = 5
-
-          erf.perturbation_nondimensional = 0.042 # Ri
-          erf.perturbation_T_infinity = 300.0
-
-The box perturbation method (BPM) perturbs the temperature field :math:`\rho \theta` in a volume (box) format. Each box computes a perturbation update time and amplitude, then independently update at its respective update interval during runtime. A single perturbation amplitude is seen by the computational cells that falls within this box. A pseudo-random perturbations (ie. white noise) is applied over the range :math:`[-\phi, +\phi]` then introduced to the :math:`\rho \theta` field via source term (:math:`F_{\rho \theta}`). As temperature is transported and through the action of the subgrid-scale (SGS) filter for eddy viscosity, white noise temperature perturbations become colored noise in the velocity field.
-
-Using the source term to perturb the momentum field through buoyancy coupling requires more time compared to the "direct" perturbation method. Turbulence onset can be triggered by adjusting the size of the perturbation box, as the amplitude is heavily influenced by having the two dimensional scales of the perturbation box in the denominator.
-
-Direct type forcing
--------------------
-The ``direct`` method can also be used to effectively trip turbulence into the domain. Minute differences exists between the ``direct`` and ``source`` method, with the primary one being the perturbation amplitude is directly solved from the Richardson number relationship as,
-
-.. math::
-
-   \Phi_{PB} = \frac{Ri_{PB} {\langle U(z) \rangle}^2_{PB}}{g \beta H_{PB}}.
-
-To activate the ``direct`` type forcing, set the following inputs list.
-::
-
-          erf.perturbation_type = "direct"
-
-          erf.perturbation_direction = 1 0 0 0 0 0
-          erf.perturbation_box_dims = 16 16 8
-          erf.perturbation_layers = 3
-          erf.perturbation_offset = 5
-
-          erf.perturbation_nondimensional = 0.042 # Ri
-          erf.perturbation_T_infinity = 300.0
-
-We want to note that the ``direct`` perturbation method is sensitive to the temperature amplitude computed through the equation above, and is subject to crash the simulation when this amplitude is too large.
-
-
-Cell Perturbation Method
----------------------------
-
-The cell perturbation method (CPM) is an implementation of the CPM that is available in WRF (
-`Muñoz-Esparza et al. (2014) <https://doi.org/10.1007/s10546-014-9956-9>`_,
-`Muñoz-Esparza et al. (2015) <https://doi.org/10.1063/1.4913572>`_,
-`Muñoz-Esparza and Kosović (2018) <https://journals.ametsoc.org/view/journals/mwre/146/6/mwr-d-18-0077.1.xml>`_ ).
-The numerical implementation is similar to the box perturbation method described above with a few notable differences.
-Most notable is that there are no white noise perturbations within each box/cell, instead, the stochastic amplitude is applied to all nodes within a box/cell.
-The perturbation amplitude is formulated as follows:
-
-.. math::
-
-   \Phi_{PB} = \frac{U_g^2}{c_p Ec},
-
-where :math:`U_g` is the geostrophic wind speed and :math:`Ec` is the Eckert number.
-The geostrophic wind speed can be considered the large-scale forcing.
-Currently, this value is perscribed by the user (``erf.perturbation_Ug``) and should represent the wind speed above the boundary layer and in the free atmosphere.
-In the future, the geostrophic wind will be automatically calculated within the code.
-Previous research has shown that optimum Eckert number to be 0.2 to quickly develop turbulence (`Muñoz-Esparza and Kosović (2018) <https://journals.ametsoc.org/view/journals/mwre/146/6/mwr-d-18-0077.1.xml>`_).
-
-The perturbation update interval depends on the advective time scale for flow through the perturbation boxes/cells:
-
-.. math::
-
-   t_p = \frac{L_{PB} \cdot \text{num_layers}}{\cos{\left(\langle \theta(z) \rangle_{PB} \right)} \langle U(z) \rangle_{PB}},
-
-where :math:`\langle \theta(z) \rangle_{PB}` is the local wind direction and :math:`\langle U(z) \rangle_{PB}` is the local wind speed of the box/cell.
-
-Below is an example of the input tags necessary for a simulation with CPM:
-
-::
-
-          erf.perturbation_type = "CPM"
-
-          erf.perturbation_direction = 1 0 0 0 0 0
-          erf.perturbation_box_dims = 8 8 3
-          erf.perturbation_layers = 3
-          erf.perturbation_offset = 5
-
-          erf.perturbation_Ug = 10.0
-
-Best practices are to set :math:`{Nx}_{pb}=8`, :math:`{Ny}_{pb}=8`, and :math:`{Nz}_{pb}=3` regardless of the physical size of the boxes/cells and to set ``erf.perturbation_layers = 3``.
-
-An example using CPM with a stable atmospheric boundary layer inflow setup is available in  ``Exec/RegTests/TurbulentInflow/``.
+For turbulent inflow perturbations, including the ``erf.perturbation_type`` options and
+their placement on level subdomains, see :doc:`InflowTurbulenceGeneration`.
+
+ERF Boundary Data Files
+-----------------------
+
+For real lateral boundary conditions, ``init_type`` of ``metgrid`` or ``wrfinput``, ERF can
+write lateral boundary data to an AMReX-native file during initialization. The file name is
+configurable with ``erf.erfbdy_file`` (default ``"erfbdy"``).
+
+Use of the erfbdy file is mandatory for ``init_type`` of ``metgrid``, which is why
+``erf.write_erfbdy`` defaults to true there.
+
+For ``init_type`` of ``wrfinput`` the boundary data are read from the ``erf.nc_bdy_file``
+named in the inputs file as they are needed during time integration, and an erfbdy file is
+neither written nor read unless it is asked for: set ``erf.write_erfbdy = true`` to write
+one during initialization, and ``erf.use_erfbdy = true`` on a later run to read the boundary
+data from it rather than from ``erf.nc_bdy_file``.
+
+An erfbdy file records the domain it was built for, and ERF aborts if that does not match
+the domain of the run reading it. ERF does not, however, verify which wrfbdy file the
+boundary data came from, so an erfbdy file must be rewritten if ``erf.nc_bdy_file`` changes.

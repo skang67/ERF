@@ -17,13 +17,8 @@
 /* forward declaration */
 class ERFPC;
 
-/*! \brief Eulerian microphysics interface
- *
- * One key difference from #EulerianMicrophysics is that only the base AMR
- * level has the moisture model. Thus, for higher AMR levels, the microphysics
- * interface need not do anything. The number of conserved state variables for
- * moisture (RhoQ1, RhoQ2, ...) are the same for all AMR levels; however, for
- * levels other than the base, they just contain and evolve zeros. */
+/*! \brief Lagrangian microphysics interface sharing a particle container
+ * across AMR levels, with per-level Eulerian coupling fields. */
 class LagrangianMicrophysics : public Microphysics {
 
 public:
@@ -64,9 +59,12 @@ public:
                std::unique_ptr<amrex::MultiFab>& z_phys_nd,/*< Nodal z heights */
                std::unique_ptr<amrex::MultiFab>& detJ_cc /*< CC Jacobian determinants */) override
     {
-        if (lev > 0) return;
-        m_moist_model->Init(cons_in, grids, geom, dt_advance,
-                            z_phys_nd, detJ_cc);
+        if (lev == 0) {
+            m_moist_model->Init(cons_in, grids, geom, dt_advance,
+                                z_phys_nd, detJ_cc);
+        } else {
+            m_moist_model->InitLevel(lev, cons_in);
+        }
     }
 
     /*! \brief finish initializations steps that require flow variables */
@@ -74,7 +72,7 @@ public:
                      amrex::MultiFab& cons_in, /*!< Conserved state variable */
                      const amrex::Vector<std::unique_ptr<amrex::MultiFab>>& z_phys_nd /*!< terrain */) override
     {
-        if (lev > 0) return;
+        m_moist_model->SetCurrentLevel(lev);
         m_moist_model->FinishInit( lev, cons_in, z_phys_nd );
     }
 
@@ -88,37 +86,68 @@ public:
                   const amrex::Vector<std::unique_ptr<amrex::MultiFab>>& a_z/*!< terrain */,
                   const amrex::GpuArray<ERF_BC, AMREX_SPACEDIM*2>& a_phys_bc_types ) override
     {
-        if (lev > 0) return;
+        m_moist_model->SetCurrentLevel(lev);
         m_moist_model->Advance(dt_advance, iter, time, a_vars, a_z, a_phys_bc_types);
     }
 
     /*! \brief update microphysics variables from ERF state variables */
     void Update_Micro_Vars_Lev (const int& lev, /*! AMR level */
-                                amrex::MultiFab& cons_in /*!< Conserved state variables */) override
+                                amrex::MultiFab& cons_in, /*!< Conserved state variables */
+                                const amrex::MultiFab* base_state = nullptr) override
     {
-        if (lev > 0) return;
-        m_moist_model->Update_Micro_Vars(cons_in);
+        m_moist_model->SetCurrentLevel(lev);
+        m_moist_model->Update_Micro_Vars(cons_in, base_state);
     }
 
     /*! \brief update ERF state variables from microphysics variables */
     void Update_State_Vars_Lev (const int& lev, /*!< AMR level */
-                                amrex::MultiFab& cons_in /*!< Conserved state variables */) override
+                                amrex::MultiFab& cons_in, /*!< Conserved state variables */
+                                const amrex::MultiFab& z_phys_nd /*!< Nodal terrain heights */) override
     {
-        if (lev > 0) return;
-        m_moist_model->Update_State_Vars(cons_in);
+        m_moist_model->SetCurrentLevel(lev);
+        m_moist_model->Update_State_Vars(cons_in, z_phys_nd);
+    }
+
+    /*! \brief average down moisture multifabs from finest_level to 0 */
+    void AverageDownMicroVars (const int finest_level) override
+    {
+        m_moist_model->AverageDownMicroVars(finest_level);
+    }
+
+    /*! \brief drop the fields of a level that a regrid removes */
+    void ClearLevel (const int lev) override
+    {
+        m_moist_model->ClearLevel(lev);
+    }
+
+    /*! \brief diagnostics of the state of all levels at a step */
+    void Diagnostics (const int& step, /*!< step of the state */
+                      const amrex::Real& time, /*!< time of the state */
+                      const amrex::Vector<std::unique_ptr<amrex::MultiFab>>& z_phys_nd, /*!< terrain */
+                      const int file_name_digits /*!< minimum digits of the step in file names */) override
+    {
+        m_moist_model->Diagnostics(step, time, z_phys_nd, file_name_digits);
+    }
+
+    void Update_Diagnostic_State_Lev (const int& lev, amrex::MultiFab& cons,
+                                      const amrex::MultiFab& z) override
+    {
+        m_moist_model->SetCurrentLevel(lev);
+        m_moist_model->Update_Diagnostic_State(cons, z);
     }
 
     /*! \brief get pointer to a moisture variable */
     amrex::MultiFab* Get_Qmoist_Ptr (const int& lev, /*!< AMR level */
                                      const int& varIdx /*!< moisture variable index */) override
     {
-        return (lev > 0 ? nullptr : m_moist_model->Qmoist_Ptr(varIdx));
+        m_moist_model->SetCurrentLevel(lev);
+        return m_moist_model->Qmoist_Ptr(varIdx);
     }
 
     /*! \brief get the number of moisture model variables */
-    int Get_Qmoist_Size (const int& a_lev /*!< AMR level */) override
+    int Get_Qmoist_Size (const int& /*a_lev*/ /*!< AMR level */) override
     {
-        return (a_lev > 0 ? 0 : m_moist_model->Qmoist_Size());
+        return m_moist_model->Qmoist_Size();
     }
 
     /*! \brief get the number of  microphysics conserved moist (water-related) state variables */
@@ -127,16 +156,34 @@ public:
         return m_moist_model->Qstate_Moist_Size();
     }
 
+    /*! \brief get the number of  microphysics conserved moist (water-related) state variables that are number concentrations */
+    int Get_Qstate_Moist_NumConc_Size () override
+    {
+        return m_moist_model->Qstate_Moist_NumConc_Size();
+    }
+
     /*! \brief get the number of  microphysics conserved non-moist (non-water, i.e., other vapor/condensed species) state variables */
     int Get_Qstate_NonMoist_Size () override
     {
         return m_moist_model->Qstate_NonMoist_Size();
     }
 
-    /*! \brief initialize particles in particle container */
-    inline void initParticles ( std::unique_ptr<amrex::MultiFab>& z_phys_nd /*!< Nodal z heights */ )
+    bool Qstate_Is_Diagnostic (int q) const override
     {
-        m_moist_model->InitParticles(z_phys_nd);
+        return m_moist_model->Qstate_Is_Diagnostic(q);
+    }
+
+    SurfacePrecipAccumulationSources
+    Get_Surface_Precip_Accumulation_Ptrs (const int& lev) const override
+    {
+        return m_moist_model->Get_Surface_Precip_Accumulation_Ptrs(lev);
+    }
+
+    /*! \brief initialize particles in particle container at level a_lev */
+    inline void initParticles ( const int a_lev, /*!< AMR level */
+                                std::unique_ptr<amrex::MultiFab>& z_phys_nd /*!< Nodal z heights at level a_lev */ )
+    {
+        m_moist_model->InitParticles(a_lev, z_phys_nd);
     }
 
     /*! \brief restart particles in particle container */
@@ -159,17 +206,12 @@ public:
 
     /*! \brief get the indices and names of moisture model variables for restart
                at a given level */
-    void Get_Qmoist_Restart_Vars ( const int a_lev, /*!< level */
+    void Get_Qmoist_Restart_Vars ( const int /*a_lev*/, /*!< level */
                                    const SolverChoice& a_sc, /*!< Solver choice object */
                                    std::vector<int>& a_idx, /*!< indices */
                                    std::vector<std::string>& a_names /*!< names */ ) const override
     {
-        if (a_lev == 0) {
-            m_moist_model->Qmoist_Restart_Vars( a_sc, a_idx, a_names );
-        } else {
-            a_idx.clear();
-            a_names.clear();
-        }
+        m_moist_model->Qmoist_Restart_Vars( a_sc, a_idx, a_names );
     }
 
     /*! \brief Returns a list of additional plot variable names */
@@ -183,11 +225,14 @@ public:
                              amrex::MultiFab& a_mf,
                              const int a_lev) const override
     {
-        if (a_lev > 0) {
-            a_mf.setVal(0.0);
-            return;
-        }
-        m_moist_model->GetPlotVar(a_name, a_mf);
+        m_moist_model->SetCurrentLevel(a_lev);
+        m_moist_model->GetPlotVar(a_name, a_mf, a_lev);
+    }
+
+    /*! \brief get the diagnostics interval */
+    inline int getDiagnosticsInterval () const
+    {
+        return m_moist_model->getDiagnosticsInterval();
     }
 
      /*! \brief Populates dz_min in micro model for precipitation */
@@ -197,11 +242,11 @@ public:
         m_moist_model->Set_dzmin(dz_min);
     }
 
-    /*! \brief Populates real_width in micro model for box limiting */
-    virtual void Set_RealWidth (const int /*a_lev*/,
-                                const int real_width) const override
+     /*! \brief Populates ERF's land/water mask in the micro model */
+    virtual void Set_Lmask (const int /*a_lev*/,
+                            amrex::iMultiFab* lmask) const override
     {
-        m_moist_model->Set_RealWidth(real_width);
+        m_moist_model->Set_Lmask(lmask);
     }
 
 protected:

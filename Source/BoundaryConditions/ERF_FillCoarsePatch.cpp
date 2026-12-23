@@ -7,18 +7,17 @@
 
 using namespace amrex;
 
-/*
+/**
  * Fill valid and ghost data.
  * This version fills an entire MultiFab by interpolating from the coarser level -- this is used
  * only when a new level of refinement is being created during a run (i.e not at initialization)
  * This will never be used with static refinement.
  *
- * @param[in]  lev            level of refinement at which to fill the data
- * @param[in]  time           time at which the data should be filled
- * @param[out] mfs            Vector of MultiFabs to be filled containing, in order: cons, xvel, yvel, and zvel data
+ * @param[in] lev  level of refinement at which to fill the data
+ * @param[in] time time at which the data should be filled
  */
 void
-ERF::FillCoarsePatch (int lev, Real time)
+ERF::FillCoarsePatch (int lev, double time)
 {
     BL_PROFILE_VAR("FillCoarsePatch()",FillCoarsePatch);
     AMREX_ASSERT(lev > 0);
@@ -38,7 +37,6 @@ ERF::FillCoarsePatch (int lev, Real time)
                            &vars_new[lev-1][Vars::yvel], &vars_new[lev-1][Vars::zvel]},
                           {&vars_new[lev-1][Vars::cons],
                            &rU_new[lev-1], &rV_new[lev-1], &rW_new[lev-1]},
-                           base_state[lev-1], base_state[lev-1],
                            false, cons_only);
     }
 
@@ -64,7 +62,7 @@ ERF::FillCoarsePatch (int lev, Real time)
 
     // Fill ghost cells of coarse momentum before interpolation to fine level.
     // VelocityToMomentum above fills only valid cells (IntVect{0} grow).  On restart
-    // from a non-AMR checkpoint, init_stuff initialises rU/rV/rW_new[lev-1] with large
+    // from a non-AMR checkpoint, init_stuff initializes rU/rV/rW_new[lev-1] with large
     // sentinel values for ALL cells including ghost cells; the checkpoint read then
     // overwrites only valid cells.  InterpFromCoarseLevel (see comments below) ASSUMES
     // ghost cells at lev-1 are already filled and uses them in its stencil near periodic
@@ -79,7 +77,6 @@ ERF::FillCoarsePatch (int lev, Real time)
     // Interpolate all cell-centered variables from coarse to fine level
     // *****************************************************************
     //
-    Interpolater* mapper_c = &cell_cons_interp;
     Interpolater* mapper_f = &face_cons_linear_interp;
 
     //
@@ -90,14 +87,26 @@ ERF::FillCoarsePatch (int lev, Real time)
     IntVect ngvect_cons = vars_new[lev][Vars::cons].nGrowVect();
     int      ncomp_cons = vars_new[lev][Vars::cons].nComp();
 
-    InterpFromCoarseLevel(vars_new[lev  ][Vars::cons], ngvect_cons, IntVect(0,0,0),
-                          vars_new[lev-1][Vars::cons], 0, 0, ncomp_cons,
-                          geom[lev-1], geom[lev],
-                          refRatio(lev-1), mapper_c, domain_bcs_type, BCVars::cons_bc);
+    InterpFromCoarseLevelCons(lev, vars_new[lev][Vars::cons], ngvect_cons, vars_new[lev-1][Vars::cons]);
+
+    // Refill the valid cells so that they hold the coarse amounts (weighted by detJ, and the
+    //    scalars restored); detJ is not available in all the ghost cells
+    {
+        MultiFab mf_v(vars_new[lev][Vars::cons].boxArray(), vars_new[lev][Vars::cons].DistributionMap(),
+                      ncomp_cons, 0);
+        InterpFromCoarseLevelCons(lev, mf_v, IntVect(0), vars_new[lev-1][Vars::cons], true);
+        MultiFab::Copy(vars_new[lev][Vars::cons], mf_v, 0, 0, ncomp_cons, 0);
+    }
 
     // ***************************************************************************
     // Physical bc's for cell centered variables at domain boundary
     // ***************************************************************************
+    // Quantities ingested from boundary planes are not imposed by physbcs_cons; the density
+    // among them is also read by MomentumToVelocity below at the ingested faces
+    if (m_r2d && !solverChoice.use_real_bcs) {
+        fill_from_bndryregs(lev, {&vars_new[lev][Vars::cons], &vars_new[lev][Vars::xvel],
+                                  &vars_new[lev][Vars::yvel], &vars_new[lev][Vars::zvel]}, time, true);
+    }
     (*physbcs_cons[lev])(vars_new[lev][Vars::cons],vars_new[lev][Vars::xvel],vars_new[lev][Vars::yvel],
                          0,ncomp_cons,ngvect_cons,time,BCVars::cons_bc,true);
 
@@ -133,28 +142,34 @@ ERF::FillCoarsePatch (int lev, Real time)
     // After interpolation of momentum, convert back to velocity
     // *********************************************************
     //
-    for (int which_lev = lev-1; which_lev <= lev; which_lev++)
-    {
-        c_vfrac = nullptr;
-        if (solverChoice.terrain_type == TerrainType::EB) {
-            c_vfrac = &((get_eb(which_lev).get_const_factory())->getVolFrac());
-        }
-
-        MomentumToVelocity(vars_new[which_lev][Vars::xvel],
-                           vars_new[which_lev][Vars::yvel],
-                           vars_new[which_lev][Vars::zvel],
-                           vars_new[which_lev][Vars::cons],
-                             rU_new[which_lev],
-                             rV_new[which_lev],
-                             rW_new[which_lev],
-                           Geom(which_lev).Domain(),
-                           domain_bcs_type, c_vfrac);
+    // Only at the new fine level: the coarse velocities are already correct, and converting the
+    //    coarse momenta (made from them above) back does not reproduce them bitwise -- at the
+    //    domain-boundary faces in particular -- so it would change the coarse solution just
+    //    because a finer level was created, even with one-way coupling.
+    c_vfrac = nullptr;
+    if (solverChoice.terrain_type == TerrainType::EB) {
+        c_vfrac = &((get_eb(lev).get_const_factory())->getVolFrac());
     }
+
+    MomentumToVelocity(vars_new[lev][Vars::xvel],
+                       vars_new[lev][Vars::yvel],
+                       vars_new[lev][Vars::zvel],
+                       vars_new[lev][Vars::cons],
+                         rU_new[lev],
+                         rV_new[lev],
+                         rW_new[lev],
+                       Geom(lev).Domain(),
+                       domain_bcs_type, c_vfrac, cf_fine_side(lev, vars_new[lev][Vars::cons]));
 
     // ***************************************************************************
     // Physical bc's at domain boundary
     // ***************************************************************************
     IntVect ngvect_vels = vars_new[lev][Vars::xvel].nGrowVect();
+
+    if (m_r2d && !solverChoice.use_real_bcs) {
+        fill_from_bndryregs(lev, {&vars_new[lev][Vars::cons], &vars_new[lev][Vars::xvel],
+                                  &vars_new[lev][Vars::yvel], &vars_new[lev][Vars::zvel]}, time);
+    }
 
     (*physbcs_u[lev])(vars_new[lev][Vars::xvel],vars_new[lev][Vars::xvel],vars_new[lev][Vars::yvel],
                       ngvect_vels,time,BCVars::xvel_bc,true);
@@ -164,6 +179,6 @@ ERF::FillCoarsePatch (int lev, Real time)
                       ngvect_vels,time,BCVars::zvel_bc,true);
 
     // ***************************************************************************
-    // Since lev > 0 here we don't worry about m_r2d or wrfbdy data
+    // Since lev > 0 here we don't worry about wrfbdy data
     // ***************************************************************************
 }

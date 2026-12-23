@@ -3,7 +3,9 @@
 #include <fstream>
 #include <AMReX_PlotFileUtil.H>
 #include <AMReX_Reduce.H>
-#include "ERF_Constants.H"
+#include <AMReX_String.H>
+#include <cmath>
+#include "ERF_NumericalConstants.H"
 #include "ERF_SuperDropletPC.H"
 
 #ifdef ERF_USE_PARTICLES
@@ -32,6 +34,11 @@ Vector<std::string> SuperDropletPC::varNames () const
     for (int i = 0; i < m_num_species; i++) {
         retval.push_back(std::string("species_mass_"+getEnumNameString(m_species_mat[i]->m_name)));
     }
+    retval.push_back("T_fz");
+    retval.push_back("a");
+    retval.push_back("c");
+    retval.push_back("m_rime");
+    retval.push_back("n_mono");
     return retval;
 }
 
@@ -67,9 +74,12 @@ Vector<std::string> SuperDropletPC::meshPlotVarNames () const
 }
 
 /*! Compute diagnostics (max, min, avg radius, mass, etc) */
-void SuperDropletPC::Diagnostics( const int a_iter,
-                                  const Real a_time,
-                                  const bool a_flag )
+void SuperDropletPC::Diagnostics ( const int a_step,
+                                  const int a_lev,
+                                  const double a_time,
+                                  const bool a_flag,
+                                  const MultiFab& a_z_phys_nd,
+                                  const int a_file_name_digits )
 {
     BL_PROFILE("SuperDropletPC::Diagnostics()");
 
@@ -85,6 +95,7 @@ void SuperDropletPC::Diagnostics( const int a_iter,
 #endif
 
     // Fused reduction: compute min, max, and weighted sum for all attributes in a single pass
+    // Use ReduceData with array-based approach for fused reduction
     using ReduceTuple = GpuTuple<Real, Real, Real, Real, Real, Real, Real,  // min values (7)
                                  Real, Real, Real, Real, Real, Real, Real,  // max values (7)
                                  Real, Real, Real, Real, Real, Real, Real,  // sum values (7)
@@ -120,15 +131,15 @@ void SuperDropletPC::Diagnostics( const int a_iter,
             reduce_ops.eval(np, r,
                 [=] AMREX_GPU_DEVICE (int i) -> ReduceTuple
                 {
-                    const Real n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
-                    const Real radius = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::radius][i];
-                    const Real mass = ptd.m_rdata[SuperDropletsRealIdxSoA::mass][i];
-                    const Real vx = ptd.m_rdata[SuperDropletsRealIdxSoA::vx][i];
-                    const Real vy = ptd.m_rdata[SuperDropletsRealIdxSoA::vy][i];
-                    const Real vz = ptd.m_rdata[SuperDropletsRealIdxSoA::vz][i];
-                    const Real term_vel = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::term_vel][i];
+                    const Real n = static_cast<Real>(ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i]);
+                    const Real radius = static_cast<Real>(ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::radius][i]);
+                    const Real mass = static_cast<Real>(ptd.m_rdata[SuperDropletsRealIdx::mass][i]);
+                    const Real vx = static_cast<Real>(ptd.m_rdata[SuperDropletsRealIdx::vx][i]);
+                    const Real vy = static_cast<Real>(ptd.m_rdata[SuperDropletsRealIdx::vy][i]);
+                    const Real vz = static_cast<Real>(ptd.m_rdata[SuperDropletsRealIdx::vz][i]);
+                    const Real term_vel = static_cast<Real>(ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::term_vel][i]);
 #ifdef ERF_USE_ML_UPHYS_DIAGNOSTICS
-                    const Real cond_t = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::cond_tendency][i];
+                    const Real cond_t = static_cast<Real>(ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::cond_tendency][i]);
 #endif
 
                     return {
@@ -282,16 +293,16 @@ void SuperDropletPC::Diagnostics( const int a_iter,
     for (int is = 0; is < m_num_species; is++) {
         min_mass_species[is] = ReduceMin( *this,
                                           [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
-                                          { return ptd.m_runtime_rdata[ridx_s(is,na,ns)][i]; } );
+                                          { return static_cast<Real>(ptd.m_runtime_rdata[ridx_s(is,na,ns)][i]); } );
         max_mass_species[is] = ReduceMax( *this,
                                           [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
-                                          { return ptd.m_runtime_rdata[ridx_s(is,na,ns)][i]; } );
+                                          { return static_cast<Real>(ptd.m_runtime_rdata[ridx_s(is,na,ns)][i]); } );
         avg_mass_species[is] = ReduceSum( *this,
                                           [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                           {
                                               auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                               auto m = ptd.m_runtime_rdata[ridx_s(is,na,ns)][i];
-                                              return n*m;
+                                              return static_cast<Real>(n*m);
                                           } );
     }
     ParallelDescriptor::ReduceRealMin(min_mass_species.data(),m_num_species);
@@ -314,16 +325,16 @@ void SuperDropletPC::Diagnostics( const int a_iter,
     for (int ia = 0; ia < m_num_aerosols; ia++) {
         min_mass_aerosols[ia] = ReduceMin( *this,
                                            [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
-                                           { return ptd.m_runtime_rdata[ridx_a(ia,na,ns)][i]; } );
+                                           { return static_cast<Real>(ptd.m_runtime_rdata[ridx_a(ia,na,ns)][i]); } );
         max_mass_aerosols[ia] = ReduceMax( *this,
                                            [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
-                                           { return ptd.m_runtime_rdata[ridx_a(ia,na,ns)][i]; } );
+                                           { return static_cast<Real>(ptd.m_runtime_rdata[ridx_a(ia,na,ns)][i]); } );
         avg_mass_aerosols[ia] = ReduceSum( *this,
                                            [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                            {
                                                auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                                auto m = ptd.m_runtime_rdata[ridx_a(ia,na,ns)][i];
-                                               return n*m;
+                                               return static_cast<Real>(n*m);
                                            } );
     }
     ParallelDescriptor::ReduceRealMin(min_mass_aerosols.data(),m_num_aerosols);
@@ -375,6 +386,184 @@ void SuperDropletPC::Diagnostics( const int a_iter,
         }
     }
 
+    if (m_idx_i >= 0) {
+
+        auto idx_i = m_idx_i;
+
+        auto min_par_Tfz = ReduceMin( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      { return ptd.m_runtime_rdata[ridx_ice_Tfz(na,ns)][i]; } );
+
+        auto max_par_Tfz = ReduceMax( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      { return ptd.m_runtime_rdata[ridx_ice_Tfz(na,ns)][i]; } );
+
+        auto avg_par_Tfz = ReduceSum( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      {
+                                          auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
+                                          auto val = ptd.m_runtime_rdata[ridx_ice_Tfz(na,ns)][i];
+                                          return n*val;
+                                      } );
+
+        auto min_par_a   = ReduceMin( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      { return ptd.m_runtime_rdata[ridx_ice_a(na,ns)][i]; } );
+
+        auto max_par_a   = ReduceMax( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      { return ptd.m_runtime_rdata[ridx_ice_a(na,ns)][i]; } );
+
+        auto avg_par_a   = ReduceSum( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      {
+                                          auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
+                                          auto val = ptd.m_runtime_rdata[ridx_ice_a(na,ns)][i];
+                                          return n*val;
+                                      } );
+
+        auto min_par_c   = ReduceMin( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      { return ptd.m_runtime_rdata[ridx_ice_c(na,ns)][i]; } );
+
+        auto max_par_c   = ReduceMax( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      { return ptd.m_runtime_rdata[ridx_ice_c(na,ns)][i]; } );
+
+        auto avg_par_c   = ReduceSum( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      {
+                                          auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
+                                          auto val = ptd.m_runtime_rdata[ridx_ice_c(na,ns)][i];
+                                          return n*val;
+                                      } );
+
+        auto min_par_rho = ReduceMin( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      {
+                                          return ice_rho( ptd.m_runtime_rdata[ridx_ice_a(na,ns)][i],
+                                                          ptd.m_runtime_rdata[ridx_ice_c(na,ns)][i],
+                                                          ptd.m_runtime_rdata[ridx_s(idx_i,na,ns)][i]);
+                                      } );
+
+        auto max_par_rho = ReduceMax( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      {
+                                          return ice_rho( ptd.m_runtime_rdata[ridx_ice_a(na,ns)][i],
+                                                          ptd.m_runtime_rdata[ridx_ice_c(na,ns)][i],
+                                                          ptd.m_runtime_rdata[ridx_s(idx_i,na,ns)][i]);
+                                      } );
+
+        auto avg_par_rho = ReduceSum( *this,
+                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                      {
+                                          auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
+                                          auto val = ice_rho(ptd.m_runtime_rdata[ridx_ice_a(na,ns)][i],
+                                                           ptd.m_runtime_rdata[ridx_ice_c(na,ns)][i],
+                                                           ptd.m_runtime_rdata[ridx_s(idx_i,na,ns)][i]);
+                                          return n*val;
+                                      } );
+
+        auto min_par_mrime = ReduceMin( *this,
+                                        [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                        { return ptd.m_runtime_rdata[ridx_ice_mrime(na,ns)][i]; } );
+
+        auto max_par_mrime = ReduceMax( *this,
+                                        [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                        { return ptd.m_runtime_rdata[ridx_ice_mrime(na,ns)][i]; } );
+
+        auto avg_par_mrime = ReduceSum( *this,
+                                        [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                        {
+                                            auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
+                                            auto val = ptd.m_runtime_rdata[ridx_ice_mrime(na,ns)][i];
+                                            return n*val;
+                                        } );
+
+        auto min_par_nmono = ReduceMin( *this,
+                                        [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                        { return ptd.m_runtime_rdata[ridx_ice_nmono(na,ns)][i]; } );
+
+        auto max_par_nmono = ReduceMax( *this,
+                                        [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                        { return ptd.m_runtime_rdata[ridx_ice_nmono(na,ns)][i]; } );
+
+        auto avg_par_nmono = ReduceSum( *this,
+                                        [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
+                                        {
+                                            auto n = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
+                                            auto val = ptd.m_runtime_rdata[ridx_ice_nmono(na,ns)][i];
+                                            return n*val;
+                                        } );
+
+        ParallelDescriptor::ReduceRealMin(&min_par_Tfz,1);
+        ParallelDescriptor::ReduceRealMin(&min_par_a,1);
+        ParallelDescriptor::ReduceRealMin(&min_par_c,1);
+        ParallelDescriptor::ReduceRealMin(&min_par_rho,1);
+        ParallelDescriptor::ReduceRealMin(&min_par_mrime,1);
+        ParallelDescriptor::ReduceRealMin(&min_par_nmono,1);
+
+        ParallelDescriptor::ReduceRealMax(&max_par_Tfz,1);
+        ParallelDescriptor::ReduceRealMax(&max_par_a,1);
+        ParallelDescriptor::ReduceRealMax(&max_par_c,1);
+        ParallelDescriptor::ReduceRealMax(&max_par_rho,1);
+        ParallelDescriptor::ReduceRealMax(&max_par_mrime,1);
+        ParallelDescriptor::ReduceRealMax(&max_par_nmono,1);
+
+        ParallelDescriptor::ReduceRealSum(&avg_par_Tfz,1);
+        ParallelDescriptor::ReduceRealSum(&avg_par_a,1);
+        ParallelDescriptor::ReduceRealSum(&avg_par_c,1);
+        ParallelDescriptor::ReduceRealSum(&avg_par_rho,1);
+        ParallelDescriptor::ReduceRealSum(&avg_par_mrime,1);
+        ParallelDescriptor::ReduceRealSum(&avg_par_nmono,1);
+
+        if (num_total_particles > 0) {
+            avg_par_Tfz /= num_total_particles;
+            avg_par_a /= num_total_particles;
+            avg_par_c /= num_total_particles;
+            avg_par_rho /= num_total_particles;
+            avg_par_mrime /= num_total_particles;
+            avg_par_nmono /= num_total_particles;
+        } else {
+
+            min_par_Tfz = 0;
+            min_par_a = 0;
+            min_par_c = 0;
+            min_par_rho = 0;
+            min_par_mrime = 0;
+            min_par_nmono = 0;
+
+            max_par_Tfz = 0;
+            max_par_a = 0;
+            max_par_c = 0;
+            max_par_rho = 0;
+            max_par_mrime = 0;
+            max_par_nmono = 0;
+
+            avg_par_Tfz = 0;
+            avg_par_a = 0;
+            avg_par_c = 0;
+            avg_par_rho = 0;
+            avg_par_mrime = 0;
+            avg_par_nmono = 0;
+        }
+
+        if (num_total_particles > 0) {
+            Print() << "    freezing temperature [K]: "
+                    << min_par_Tfz << ", " << max_par_Tfz << ", " << avg_par_Tfz << "\n"
+                    << "    eq. radius [m]: "
+                    << min_par_a << ", " << max_par_a << ", " << avg_par_a << "\n"
+                    << "    polar. radius [m]: "
+                    << min_par_c << ", " << max_par_c << ", " << avg_par_c << "\n"
+                    << "    apparent ice density [kg/m^3]: "
+                    << min_par_rho << ", " << max_par_rho << ", " << avg_par_rho << "\n"
+                    << "    rime mass [kg]: "
+                    << min_par_mrime << ", " << max_par_mrime << ", " << avg_par_mrime << "\n"
+                    << "    num. primary crystals: "
+                    << min_par_nmono << ", " << max_par_nmono << ", " << avg_par_nmono << "\n";
+        }
+    }
+
 
     Long num_unconverged_particles = m_num_unconverged_particles;
     m_num_unconverged_particles = 0;
@@ -399,10 +588,10 @@ void SuperDropletPC::Diagnostics( const int a_iter,
             auto r_eff_min_aero = std::cbrt( min_mass_aerosols[ia] / (four_thirds_pi*rho) );
             if ((r_eff_min_aero < r_eff_min) && (r_eff_min_aero > Real(1.0e-10))) { r_eff_min = r_eff_min_aero; }
         }
-        ComputeDistributions( a_iter, r_eff_min, r_eff_max );
+        ComputeDistributions( a_step, a_lev, r_eff_min, r_eff_max, a_z_phys_nd, a_file_name_digits );
 #ifdef ERF_USE_ML_UPHYS_DIAGNOSTICS
-        ComputeBinnedDistributions( a_iter);
-        ComputeBinnedDistributionsCell( a_iter, a_time);
+        ComputeBinnedDistributions( a_step, a_lev, a_z_phys_nd, a_file_name_digits );
+        ComputeBinnedDistributionsCell( a_step, a_lev, a_time, a_z_phys_nd, a_file_name_digits );
 #else
         amrex::ignore_unused(a_time);
 #endif
@@ -412,17 +601,22 @@ void SuperDropletPC::Diagnostics( const int a_iter,
 /*! Compute and write the distributions (as a function of the log of
     the droplet radius. The file written is a text file with multiple columns:
     R, g_mass(ln R), g_n(ln R) */
-void SuperDropletPC::ComputeDistributions( const int a_iter,
+void SuperDropletPC::ComputeDistributions ( const int a_step,
+                                           const int a_lev,
                                            const ParticleReal a_r_min,
-                                           const ParticleReal a_r_max )
+                                           const ParticleReal a_r_max,
+                                           const MultiFab& a_z_phys_nd,
+                                           const int a_file_name_digits )
 {
     BL_PROFILE("SuperDropletPC::ComputeDistributions()");
     int Nr = m_distribution_grid_size;
 
-    const Geometry& geom = m_gdb->Geom(m_lev);
+    const Geometry& geom = m_gdb->Geom(a_lev);
     const auto dxi = geom.InvCellSizeArray();
 
-    const ParticleReal inv_cell_volume = dxi[0]*dxi[1]*dxi[2];
+    const ParticleReal inv_cell_volume = m_variable_dz
+                                       ? static_cast<ParticleReal>(one / meanCellVolume(a_lev, a_z_phys_nd))
+                                       : dxi[0]*dxi[1]*dxi[2];
     const ParticleReal inv_bin_size
         = one / (  static_cast<ParticleReal>(m_coalescence_bin_size[0])
                  * static_cast<ParticleReal>(m_coalescence_bin_size[1])
@@ -441,7 +635,7 @@ void SuperDropletPC::ComputeDistributions( const int a_iter,
 
     // Set ln R grid
     for (int n = 0; n < Nr; n++) {
-        ln_R[n] = std::log(a_r_min) + n*(std::log(a_r_max)-std::log(a_r_min))/(Nr-1);
+        ln_R[n] = static_cast<Real>(std::log(a_r_min) + n*(std::log(a_r_max)-std::log(a_r_min))/(Nr-1));
     }
 
     const auto np = NumSuperDroplets();
@@ -460,24 +654,24 @@ void SuperDropletPC::ComputeDistributions( const int a_iter,
         g_mass_ln_R[n] = ReduceSum(  *this,
                                      [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                      {
-                                         auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                                         int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                                          auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                          auto mi = ptd.m_runtime_rdata[ridx_s(idx_w,na,ns)][i];
                                          auto ri = std::cbrt( mi / (four_thirds_pi*rho_w) );
                                          auto lnRi = std::log(ri);
-                                         return gamma*ai*ni*mi*std::exp(-lambda*(lnR-lnRi)*(lnR-lnRi));
+                                         return static_cast<Real>(gamma*ai*ni*mi*std::exp(-lambda*(lnR-lnRi)*(lnR-lnRi)));
                                      } );
         for (int ia = 0; ia < m_num_aerosols; ia++) {
             const auto rho = m_aerosol_mat[ia]->m_density;
             g_amass_ln_R[ia][n] = ReduceSum(*this,
                                             [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                             {
-                                                auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                                                int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                                                 auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                                 auto mi = ptd.m_runtime_rdata[ridx_a(ia,na,ns)][i];
                                                 auto ri = std::cbrt( mi / (four_thirds_pi*rho) );
                                                 auto lnRi = std::log(ri);
-                                                return gamma*ai*ni*mi*std::exp(-lambda*(lnR-lnRi)*(lnR-lnRi));
+                                                return static_cast<Real>(gamma*ai*ni*mi*std::exp(-lambda*(lnR-lnRi)*(lnR-lnRi)));
                                             } );
         }
         for (int ia = m_num_aerosols; ia < m_num_aerosols+m_num_species; ia++) {
@@ -486,12 +680,12 @@ void SuperDropletPC::ComputeDistributions( const int a_iter,
             g_amass_ln_R[ia][n] = ReduceSum(*this,
                                             [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                             {
-                                                auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                                                int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                                                 auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                                 auto mi = ptd.m_runtime_rdata[ridx_s(is,na,ns)][i];
                                                 auto ri = std::cbrt( mi / (four_thirds_pi*rho) );
                                                 auto lnRi = std::log(ri);
-                                                return gamma*ai*ni*mi*std::exp(-lambda*(lnR-lnRi)*(lnR-lnRi));
+                                                return static_cast<Real>(gamma*ai*ni*mi*std::exp(-lambda*(lnR-lnRi)*(lnR-lnRi)));
                                             } );
         }
     }
@@ -503,10 +697,7 @@ void SuperDropletPC::ComputeDistributions( const int a_iter,
     }
 
     // Write to file
-    char iter_str[12]; snprintf(iter_str, sizeof(iter_str), "%05d", a_iter+1);
-    std::string output_filename =   m_name
-                                    + "_g_lnR_"
-                                    + std::string(iter_str) + ".txt";
+    std::string output_filename = Concatenate(m_name + "_g_lnR_", a_step, a_file_name_digits) + ".txt";
     Print() << "Writing " << output_filename << "\n";
     if (ParallelDescriptor::IOProcessor()) {
         std::ofstream outfile;
@@ -532,16 +723,21 @@ void SuperDropletPC::ComputeDistributions( const int a_iter,
 /*! Compute and write the distributions (as a function of the log of
     the droplet radius. The file written is a text file with multiple columns:
     R, g_mass(ln R), g_n(ln R) */
-void SuperDropletPC::ComputeBinnedDistributions( const int a_iter)
+void SuperDropletPC::ComputeBinnedDistributions ( const int a_step, const int a_lev,
+                                                  const MultiFab& a_z_phys_nd,
+                                                  const int a_file_name_digits )
 {
     BL_PROFILE("SuperDropletPC::ComputeBinnedDistributions()");
     int Nbin = m_distribution_grid_size;
     auto r_min = m_bindist_rmin;
     auto r_max = m_bindist_rmax;
 
-    const Geometry& geom = m_gdb->Geom(m_lev);
+    const Geometry& geom = m_gdb->Geom(a_lev);
     const auto dxi = geom.InvCellSizeArray();
-    const ParticleReal inv_cell_volume = dxi[0]*dxi[1]*dxi[2]; // divide by cell volume
+    // divide by cell volume
+    const ParticleReal inv_cell_volume = m_variable_dz
+                                       ? static_cast<ParticleReal>(one / meanCellVolume(a_lev, a_z_phys_nd))
+                                       : dxi[0]*dxi[1]*dxi[2];
 
     Vector<Real> ln_R, g_num_ln_R, g_mass_ln_R;
     ln_R.resize(Nbin+1); // one extra: denotes left and right bounds of each DSD bin
@@ -567,7 +763,7 @@ void SuperDropletPC::ComputeBinnedDistributions( const int a_iter)
         g_mass_ln_R[n] = ReduceSum(  *this,
                                     [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                     {
-                                        auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                                        int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                                         auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                         auto mi = ptd.m_runtime_rdata[ridx_s(idx_w,na,ns)][i];
                                         auto ri = std::cbrt( mi / (four_thirds_pi*density) );
@@ -577,7 +773,7 @@ void SuperDropletPC::ComputeBinnedDistributions( const int a_iter)
         g_num_ln_R[n] = ReduceSum(  *this,
                                     [=] AMREX_GPU_HOST_DEVICE (const SDTDType& ptd, const int i) -> Real
                                     {
-                                        auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                                        int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                                         auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                                         auto mi = ptd.m_runtime_rdata[ridx_s(idx_w,na,ns)][i];
                                         auto ri = std::cbrt( mi / (four_thirds_pi*density) );
@@ -591,10 +787,7 @@ void SuperDropletPC::ComputeBinnedDistributions( const int a_iter)
     ParallelDescriptor::ReduceRealSum(g_num_ln_R.dataPtr(), Nbin);
 
     // Write to file
-    char iter_str[12]; snprintf(iter_str, sizeof(iter_str), "%05d", a_iter+1);
-    std::string output_filename =   m_name
-                                    + "_binned_dsd_"
-                                    + std::string(iter_str) + ".txt";
+    std::string output_filename = Concatenate(m_name + "_binned_dsd_", a_step, a_file_name_digits) + ".txt";
                                     Print() << "Writing " << output_filename << "\n";
     if (ParallelDescriptor::IOProcessor()) {
     std::ofstream outfile;
@@ -618,8 +811,11 @@ void SuperDropletPC::ComputeBinnedDistributions( const int a_iter)
 /*! Compute and write the cell-wise distributions (as a function of the log of
     the droplet radius. The file written is a text file with multiple columns:
     R, g_mass(ln R), g_n(ln R) */
-void SuperDropletPC::ComputeBinnedDistributionsCell( const int a_iter,
-                                                     const Real a_time )
+void SuperDropletPC::ComputeBinnedDistributionsCell ( const int a_step,
+                                                     const int a_lev,
+                                                     const amrex::Real a_time,
+                                                     const MultiFab& a_z_phys_nd,
+                                                     const int a_file_name_digits )
 {
     BL_PROFILE("SuperDropletPC::ComputeBinnedDistributionsCell()");
     AMREX_ASSERT(OK());
@@ -629,11 +825,12 @@ void SuperDropletPC::ComputeBinnedDistributionsCell( const int a_iter,
     auto r_min = m_bindist_rmin;
     auto r_max = m_bindist_rmax;
 
-    const auto& geom = Geom(m_lev);
+    const auto& geom = Geom(a_lev);
     const auto plo = geom.ProbLoArray();
     const auto dxi = geom.InvCellSizeArray();
     const auto domain = geom.Domain();
-    const ParticleReal inv_cell_volume = dxi[0]*dxi[1]*dxi[2]; // divide by cell volume
+    // divide by cell volume; on a stretched or terrain-fitted mesh, by each cell's volume after the deposit
+    const ParticleReal inv_cell_volume = m_variable_dz ? ParticleReal(one) : dxi[0]*dxi[1]*dxi[2];
 
     // Set ln R grid
     Vector<Real> ln_R;
@@ -659,13 +856,13 @@ void SuperDropletPC::ComputeBinnedDistributionsCell( const int a_iter,
         char r_str[12]; snprintf(r_str, sizeof(r_str), "%1.4e", r_l);
         varnames[n] = std::string(r_str);
 
-        ParticleToMesh( *this, m_mass_ln_R_mf, m_lev,
+        ParticleToMesh( *this, m_mass_ln_R_mf, a_lev,
             [=] AMREX_GPU_DEVICE (  const SDTDType& ptd, int i, Array4<Real> const& mf_arr)
             {
                 auto p = ptd.m_aos[i];
                 auto iv = getParticleCell(p, plo, dxi, domain);
 
-                auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                 auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                 auto mi = ptd.m_runtime_rdata[ridx_s(idx_w,na,ns)][i];
                 auto ri = std::cbrt( mi / (four_thirds_pi*density) );
@@ -674,13 +871,13 @@ void SuperDropletPC::ComputeBinnedDistributionsCell( const int a_iter,
                 Gpu::Atomic::AddNoRet(&mf_arr(iv, n), (ai*ni*mi*inbin * inv_cell_volume / dln_R));
             }, false);
 
-        ParticleToMesh( *this, m_num_ln_R_mf, m_lev,
+        ParticleToMesh( *this, m_num_ln_R_mf, a_lev,
             [=] AMREX_GPU_DEVICE (  const SDTDType& ptd, int i, Array4<Real> const& mf_arr)
             {
                 auto p = ptd.m_aos[i];
                 auto iv = getParticleCell(p, plo, dxi, domain);
 
-                auto ai = ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i];
+                int ai = (ptd.m_runtime_idata[SuperDropletsIntIdxSoA_RT::active][i] > 0) ? 1 : 0;
                 auto ni = ptd.m_runtime_rdata[SuperDropletsRealIdxSoA_RT::multiplicity][i];
                 auto mi = ptd.m_runtime_rdata[ridx_s(idx_w,na,ns)][i];
                 auto ri = std::cbrt( mi / (four_thirds_pi*density) );
@@ -691,35 +888,67 @@ void SuperDropletPC::ComputeBinnedDistributionsCell( const int a_iter,
 
     }
 
+    if (m_variable_dz) {
+        // the node heights on the grids of the distributions, which keep the grids they were defined on
+        MultiFab z_nd(amrex::convert(m_num_ln_R_mf.boxArray(), IntVect(1)), m_num_ln_R_mf.DistributionMap(), 1, 0);
+        z_nd.ParallelCopy(a_z_phys_nd, 0, 0, 1);
+        const auto dx = geom.CellSizeArray();
+        for (MFIter mfi(m_num_ln_R_mf); mfi.isValid(); ++mfi) {
+            const SDCellVolume cell_vol{dx, z_nd.const_array(mfi), true};
+            const auto mass_arr = m_mass_ln_R_mf.array(mfi);
+            const auto num_arr = m_num_ln_R_mf.array(mfi);
+            ParallelFor(mfi.validbox(), Nbin, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+            {
+                const Real vol = cell_vol(i,j,k);
+                mass_arr(i,j,k,n) /= vol;
+                num_arr(i,j,k,n) /= vol;
+            });
+        }
+    }
+
 
     // Write to file
     {
-        char iter_str[12]; snprintf(iter_str, sizeof(iter_str), "%05d", a_iter+1);
-        std::string op_fname =   m_name
-                               + "_binned_dsd_mass_"
-                               + std::string(iter_str);
+        std::string op_fname = Concatenate(m_name + "_binned_dsd_mass_", a_step, a_file_name_digits);
         Print() << "Writing " << op_fname << "\n";
         WriteSingleLevelPlotfile ( op_fname,
                                    m_mass_ln_R_mf,
                                    varnames,
                                    geom,
                                    a_time,
-                                   a_iter );
+                                   a_step );
     }
     {
-        char iter_str[12]; snprintf(iter_str, sizeof(iter_str), "%05d", a_iter+1);
-        std::string op_fname =   m_name
-                               + "_binned_dsd_number_"
-                               + std::string(iter_str);
+        std::string op_fname = Concatenate(m_name + "_binned_dsd_number_", a_step, a_file_name_digits);
         Print() << "Writing " << op_fname << "\n";
         WriteSingleLevelPlotfile ( op_fname,
                                    m_num_ln_R_mf,
                                    varnames,
                                    geom,
                                    a_time,
-                                   a_iter );
+                                   a_step );
     }
 }
 #endif
+
+Real SuperDropletPC::meanCellVolume ( const int a_lev, const MultiFab& a_z_phys_nd ) const
+{
+    BL_PROFILE("SuperDropletPC::meanCellVolume()");
+    const auto dx = Geom(a_lev).CellSizeArray();
+    ReduceOps<ReduceOpSum> reduce_op;
+    ReduceData<Real> reduce_data(reduce_op);
+    for (MFIter mfi(a_z_phys_nd); mfi.isValid(); ++mfi) {
+        const Box cbx = amrex::enclosedCells(mfi.validbox());
+        const SDCellVolume cell_vol{dx, a_z_phys_nd.const_array(mfi), true};
+        reduce_op.eval(cbx, reduce_data, [=] AMREX_GPU_DEVICE (int i, int j, int k) -> GpuTuple<Real>
+        {
+            return { cell_vol(i,j,k) };
+        });
+    }
+    Real volume = amrex::get<0>(reduce_data.value(reduce_op));
+    ParallelDescriptor::ReduceRealSum(volume);
+    const auto num_cells = amrex::convert(a_z_phys_nd.boxArray(), IndexType::TheCellType()).numPts();
+    return volume / static_cast<Real>(num_cells);
+}
 
 #endif

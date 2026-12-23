@@ -4,13 +4,14 @@ on:
     types:
       - closed
 
-# This workflow does not have the permission to clean up cache for PRs
-# originated from a fork. The purpose here is to trigger a workflow_run
-# cleanup-cache-postpr.yml that has the right permission.
+# Beacon to trigger CancelStaleCI via workflow_run (fork PRs get a read-only token).
+
+permissions: {}
 
 jobs:
   noop:
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - name: No OP
-        run: echo "This workflow is going to trigger CleanUpCachePostPR."
+        run: echo "This workflow is going to trigger CancelStaleCI."

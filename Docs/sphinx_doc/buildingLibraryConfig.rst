@@ -32,16 +32,13 @@ ERF integrates external libraries for core functionality and advanced physics:
      - Parallel I/O backend for NetCDF
      - Optional
      - ``-DERF_ENABLE_HDF5=ON``
-   * - **SHOC**
+   * - **Native SHOC**
      - Turbulence and cloud macrophysics (:ref:`SHOC`)
-     - Optional
-     - ``-DERF_ENABLE_SHOC=ON`` / ``USE_SHOC=TRUE``
-   * - **P3**
-     - Microphysics (:ref:`Microphysics`)
-     - Optional
-     - ``-DERF_ENABLE_P3=ON`` / ``USE_P3=TRUE``
+     - Always built
+     - ``erf.pbl_type = NATIVE_SHOC``
    * - **RRTMGP**
-     - Radiation model
+     - Radiation model; its AMReX backend is in every build with NetCDF,
+       and this option adds its Kokkos backend (the RRTMGP library)
      - Optional
      - ``-DERF_ENABLE_RRTMGP=ON`` / ``USE_RRTMGP=TRUE``
    * - **ZFP**
@@ -291,79 +288,30 @@ ERF integrates specialized libraries for advanced atmospheric physics modeling.
 SHOC (Turbulence)
 ~~~~~~~~~~~~~~~~~
 
-SHOC (Simplified Higher-Order Closure) provides turbulence and cloud macrophysics from the E3SM project. For theory and implementation details, see :ref:`SHOC` in the PBL schemes documentation.
+SHOC (Simplified Higher-Order Closure) provides turbulence and cloud
+macrophysics. ERF's native SHOC is always built in tree and needs no build
+option or external library. Select it at runtime with
+``erf.pbl_type = NATIVE_SHOC``.
 
-**Prerequisites:**
-
-.. code-block:: bash
-
-   # Initialize E3SM submodules
-   export ERF_DIR=/path/to/ERF
-   source $ERF_DIR/Build/GNU_Ekat/eamxx_clone.sh
-
-**Configuration:**
-
-.. tab-set::
-
-   .. tab-item:: CMake
-
-      .. code-block:: bash
-
-         cmake -DERF_ENABLE_SHOC=ON \
-               -DERF_ENABLE_MPI=ON \
-               ..
-
-   .. tab-item:: GNU Make
-
-      .. code-block:: bash
-
-         source Build/GNU_Ekat/ekat_build_commands.sh
-         make USE_SHOC=TRUE USE_MPI=TRUE
-
-.. note::
-   SHOC requires MPI and automatically enables EKAT (provides Kokkos for GPU support).
-
-P3 (Microphysics)
-~~~~~~~~~~~~~~~~~
-
-P3 (Predicted Particle Properties) provides microphysics modeling from E3SM. For theory details, see :ref:`Microphysics` documentation.
-
-**Prerequisites:**
-
-.. code-block:: bash
-
-   # Initialize E3SM submodules (same as SHOC)
-   export ERF_DIR=/path/to/ERF
-   source $ERF_DIR/Build/GNU_Ekat/eamxx_clone.sh
-
-**Configuration:**
-
-.. tab-set::
-
-   .. tab-item:: CMake
-
-      .. code-block:: bash
-
-         cmake -DERF_ENABLE_P3=ON \
-               -DERF_ENABLE_MPI=ON \
-               ..
-
-   .. tab-item:: GNU Make
-
-      .. code-block:: bash
-
-         source Build/GNU_Ekat/ekat_build_commands.sh
-         make USE_P3=TRUE USE_MPI=TRUE
-
-.. note::
-   P3 requires MPI and automatically enables EKAT (provides Kokkos).
+For theory and runtime details, see :ref:`SHOC` in the PBL schemes
+documentation.
 
 RRTMGP (Radiation)
 ~~~~~~~~~~~~~~~~~~
 
 RRTMGP (Rapid Radiative Transfer Model for GCMs) provides radiation calculations.
+It has two implementations, chosen at run time by ``erf.rrtmgp_backend``, which give
+the same answers bit for bit:
 
-**Prerequisites:**
+* ``amrex``: ERF's AMReX port, which needs neither Kokkos nor the RRTMGP library.
+  It is in every build with NetCDF (``-DERF_ENABLE_NETCDF=ON`` / ``USE_NETCDF=TRUE``),
+  which it uses to read the lookup tables, so ``erf.radiation_model = RRTMGP`` needs
+  no other option.
+* ``kokkos``: the RRTMGP library's Kokkos classes, built with the options below.
+  Not available in single precision, where the library's minor-gas scaling overflows.
+  ``both`` runs the two and reports how far apart they are.
+
+**Prerequisites for the Kokkos backend:**
 
 Requires NetCDF and MPI:
 
@@ -381,7 +329,7 @@ Or with GNU Make:
    make USE_RRTMGP=TRUE USE_NETCDF=TRUE USE_MPI=TRUE
 
 .. note::
-   RRTMGP automatically enables EKAT (provides Kokkos) and requires both NetCDF and MPI.
+   ``USE_RRTMGP`` / ``ERF_ENABLE_RRTMGP`` automatically enables Kokkos and requires both NetCDF and MPI; Kokkos is initialized at run time only when ``erf.rrtmgp_backend`` is ``kokkos`` or ``both``. GNU Make builds the ``Submodules/kokkos`` submodule under ``Submodules/kokkos/build/<config>``, or uses the install that ``ERF_KOKKOS_HOME`` points at (see ``Exec/Make.ERF``).
 
 .. dropdown:: Advanced: ZFP Compression
    :icon: tools

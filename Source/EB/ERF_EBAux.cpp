@@ -1,3 +1,7 @@
+/**
+ * \file ERF_EBAux.cpp
+ * \brief Implements auxiliary face-centered EB geometry reconstruction.
+ */
 #include <AMReX_BoxList.H>
 #include <AMReX_ParmParse.H>
 #include <ERF_EBAux.H>
@@ -10,11 +14,6 @@
 using namespace amrex;
 
 eb_aux_::
-~eb_aux_ ()
-{
-}
-
-eb_aux_::
 eb_aux_ ()
   : m_verbose(0)
 // ,m_defined(0)
@@ -22,7 +21,7 @@ eb_aux_ ()
 
 void
 eb_aux_::
-define( [[maybe_unused]] int const& a_level,
+define ( [[maybe_unused]] int const& a_level,
         int const& a_idim,
         Geometry            const& a_geom,
         BoxArray            const& a_grids,
@@ -36,14 +35,16 @@ define( [[maybe_unused]] int const& a_level,
   Real small_volfrac = Real(1.e-14);
   ParmParse pp("eb2");
   pp.queryAdd("small_volfrac", small_volfrac);
-  const Real small_value = Real(1.e-15);
+  // Snap centroid/normal components that are pure roundoff to exactly zero.
+  const Real small_value = Real(10)*real_eps;
 
   const IntVect vdim(IntVect::TheDimensionVector(a_idim));
 
   const BoxArray& my_grids = amrex::convert(a_grids, vdim);
 
-  m_cellflags = new FabArray<EBCellFlagFab>(my_grids, a_dmap, 1, a_ngrow[0], MFInfo(),
-                                            DefaultFabFactory<EBCellFlagFab>());
+  // NOTE: assigning here frees whatever a previous call to define() allocated
+  m_cellflags = std::make_unique<FabArray<EBCellFlagFab>>(my_grids, a_dmap, 1, a_ngrow[0], MFInfo(),
+                                                          DefaultFabFactory<EBCellFlagFab>());
 
   // Set m_cellflags type to singlevalued
   m_cellflags->setVal(EBCellFlag::TheDefaultCell());
@@ -52,17 +53,17 @@ define( [[maybe_unused]] int const& a_level,
     fab.setType(FabType::singlevalued);
   }
 
-  m_volfrac = new MultiFab(my_grids, a_dmap, 1, a_ngrow[1], MFInfo(), FArrayBoxFactory());
-  m_volcent = new MultiFab(my_grids, a_dmap, AMREX_SPACEDIM, a_ngrow[2], MFInfo(), FArrayBoxFactory());
+  m_volfrac = std::make_unique<MultiFab>(my_grids, a_dmap, 1, a_ngrow[1], MFInfo(), FArrayBoxFactory());
+  m_volcent = std::make_unique<MultiFab>(my_grids, a_dmap, AMREX_SPACEDIM, a_ngrow[2], MFInfo(), FArrayBoxFactory());
 
   for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-    m_areafrac[idim] = new MultiFab(a_grids, a_dmap,                1, a_ngrow[1]+1, MFInfo(), FArrayBoxFactory());
-    m_facecent[idim] = new MultiFab(a_grids, a_dmap, AMREX_SPACEDIM-1, a_ngrow[2], MFInfo(), FArrayBoxFactory());
+    m_areafrac[idim] = std::make_unique<MultiFab>(a_grids, a_dmap,                1, a_ngrow[1]+1, MFInfo(), FArrayBoxFactory());
+    m_facecent[idim] = std::make_unique<MultiFab>(a_grids, a_dmap, AMREX_SPACEDIM-1, a_ngrow[2], MFInfo(), FArrayBoxFactory());
   }
 
-  m_bndryarea = new MultiFab(my_grids, a_dmap, 1, a_ngrow[2], MFInfo(), FArrayBoxFactory());
-  m_bndrycent = new MultiFab(my_grids, a_dmap, AMREX_SPACEDIM, a_ngrow[2], MFInfo(), FArrayBoxFactory());
-  m_bndrynorm = new MultiFab(my_grids, a_dmap, AMREX_SPACEDIM, a_ngrow[2], MFInfo(), FArrayBoxFactory());
+  m_bndryarea = std::make_unique<MultiFab>(my_grids, a_dmap, 1, a_ngrow[2], MFInfo(), FArrayBoxFactory());
+  m_bndrycent = std::make_unique<MultiFab>(my_grids, a_dmap, AMREX_SPACEDIM, a_ngrow[2], MFInfo(), FArrayBoxFactory());
+  m_bndrynorm = std::make_unique<MultiFab>(my_grids, a_dmap, AMREX_SPACEDIM, a_ngrow[2], MFInfo(), FArrayBoxFactory());
 
   // Initialize with zeros
   m_volfrac->setVal(0.0);
@@ -326,7 +327,7 @@ define( [[maybe_unused]] int const& a_level,
             Real bnorm_y = bnorm(iv_lo,1) * dx[1];
             Real bnorm_z = bnorm(iv_lo,2) * dx[2];
 
-            Real norm = sqrt( bnorm_x*bnorm_x + bnorm_y*bnorm_y + bnorm_z*bnorm_z);
+            Real norm = std::sqrt( bnorm_x*bnorm_x + bnorm_y*bnorm_y + bnorm_z*bnorm_z);
 
             RealVect bnorm_isoparam ( bnorm_x / norm, bnorm_y / norm, bnorm_z / norm);
 
@@ -361,7 +362,7 @@ define( [[maybe_unused]] int const& a_level,
             Real bnorm_y = bnorm(iv_hi,1) * dx[1];
             Real bnorm_z = bnorm(iv_hi,2) * dx[2];
 
-            Real norm = sqrt( bnorm_x*bnorm_x + bnorm_y*bnorm_y + bnorm_z*bnorm_z);
+            Real norm = std::sqrt( bnorm_x*bnorm_x + bnorm_y*bnorm_y + bnorm_z*bnorm_z);
 
             RealVect bnorm_isoparam ( bnorm_x / norm, bnorm_y / norm, bnorm_z / norm);
 
@@ -569,14 +570,14 @@ define( [[maybe_unused]] int const& a_level,
 
             aux_flag(i,j,k).setSingleValued();
 
-            // one Volume Fraction
+            // 1. Volume Fraction
 
             Real lo_vol {lo_eb_cc.volume()}; AMREX_ASSERT(lo_vol >= zero && lo_vol <= myhalf);
             Real hi_vol {hi_eb_cc.volume()}; AMREX_ASSERT(hi_vol >= zero && hi_vol <= myhalf);
 
             aux_vfrac(i,j,k) = lo_vol + hi_vol;
 
-            // two Volume Centroid
+            // 2. Volume Centroid
 
             /* centVol() returns the coordinates based on m_rbx.
               The coordinates in the a_idim direction are in [zero,myhalf] for the low cell and in [-myhalf,zero] for the hi cell.
@@ -596,7 +597,7 @@ define( [[maybe_unused]] int const& a_level,
             aux_vcent(i,j,k,1) = ( lo_vol * lo_vcent[1] + hi_vol * hi_vcent[1] ) / aux_vfrac(i,j,k);
             aux_vcent(i,j,k,2) = ( lo_vol * lo_vcent[2] + hi_vol * hi_vcent[2] ) / aux_vfrac(i,j,k);
 
-            // three Area Fraction
+            // 3. Area Fraction
 
             Real lo_areaLo_x {lo_eb_cc.areaLo(0)};
             Real lo_areaLo_y {lo_eb_cc.areaLo(1)};
@@ -626,7 +627,7 @@ define( [[maybe_unused]] int const& a_level,
               aux_afrac_z(i,j,k+1) = (a_idim == 2) ? hi_areaHi_z : lo_areaHi_z + hi_areaHi_z;
             }
 
-            // Real(4.) Face Centroid
+            // 4. Face Centroid
 
             /* fcentLo returns the coordinates based on m_rbx.
               The coordinates in the a_idim direction are in [zero,myhalf] for the low cell and in [-myhalf,zero] for the hi cell.
@@ -746,8 +747,8 @@ define( [[maybe_unused]] int const& a_level,
                                         + hi_areaHi_y * hi_centHi_y[2] ) / aux_afrac_y(i,j+1,k)
                                       : zero;
               } else if (a_idim == 1) {
-                aux_fcent_y(i,j+1,k,0) = lo_centHi_y[0];      // x
-                aux_fcent_y(i,j+1,k,1) = lo_centHi_y[2];      // z
+                aux_fcent_y(i,j+1,k,0) = hi_centHi_y[0];      // x
+                aux_fcent_y(i,j+1,k,1) = hi_centHi_y[2];      // z
               } else if (a_idim == 2) {
                 aux_fcent_y(i,j+1,k,0) = (aux_afrac_y(i,j+1,k) > zero)   // x
                                       ? ( lo_areaHi_y * lo_centHi_y[0]
@@ -783,19 +784,19 @@ define( [[maybe_unused]] int const& a_level,
                                         + hi_areaHi_z * (hi_centHi_z[1] + myhalf) ) / aux_afrac_z(i,j,k+1)
                                       : zero;
               } else if (a_idim == 2) {
-                aux_fcent_z(i,j,k+1,0) = lo_centHi_z[0];      // x
-                aux_fcent_z(i,j,k+1,1) = lo_centHi_z[1];      // y
+                aux_fcent_z(i,j,k+1,0) = hi_centHi_z[0];      // x
+                aux_fcent_z(i,j,k+1,1) = hi_centHi_z[1];      // y
               }
             }
 
-            // Real(5.) Boundary Area
+            // 5. Boundary Area
 
             Real lo_areaBoun {lo_eb_cc.areaBoun()};
             Real hi_areaBoun {hi_eb_cc.areaBoun()};
 
             aux_barea(i,j,k) = lo_areaBoun + hi_areaBoun;
 
-            // Real(6.) Boundary Centroid
+            // 6. Boundary Centroid
 
             RealVect lo_centBoun {lo_eb_cc.centBoun()};
             RealVect hi_centBoun {hi_eb_cc.centBoun()};
@@ -814,7 +815,7 @@ define( [[maybe_unused]] int const& a_level,
               aux_bcent(i,j,k,2) = ( lo_areaBoun * (lo_centBoun[2]-myhalf) + hi_areaBoun * (hi_centBoun[2]+myhalf) ) / aux_barea(i,j,k);  // z (mapped)
             }
 
-            // Real(7.) Boundary Normal
+            // 7. Boundary Normal
 
             RealVect eb_normal = ( lo_areaBoun * lo_normal + hi_areaBoun * hi_normal )/ aux_barea(i,j,k);
 
@@ -853,6 +854,7 @@ define( [[maybe_unused]] int const& a_level,
     Array4<Real>       const& aux_afrac_x = m_areafrac[0]->array(mfi);
     Array4<Real>       const& aux_afrac_y = m_areafrac[1]->array(mfi);
     Array4<Real>       const& aux_afrac_z = m_areafrac[2]->array(mfi);
+    Array4<Real>       const& aux_afrac_idim = m_areafrac[a_idim]->array(mfi);
 
     Array4<Real>       const& aux_vcent = m_volcent->array(mfi);
     Array4<Real>       const& aux_fcent_x = m_facecent[0]->array(mfi);
@@ -966,7 +968,7 @@ define( [[maybe_unused]] int const& a_level,
           for (int d=0; d<AMREX_SPACEDIM; ++d) {
               iv_nearest[d] = Clamp(iv[d], bx_grown_1.smallEnd(d), bx_grown_1.bigEnd(d));
           }
-          aux_afrac_x(iv) = aux_afrac_x(iv_nearest);
+          aux_afrac_idim(iv) = aux_afrac_idim(iv_nearest);
         });
       }
 
@@ -1140,6 +1142,21 @@ define( [[maybe_unused]] int const& a_level,
 #endif
 }
 
+void
+eb_aux_::clear ()
+{
+    m_cellflags.reset();
+    m_volfrac.reset();
+    m_volcent.reset();
+    m_bndryarea.reset();
+    m_bndrycent.reset();
+    m_bndrynorm.reset();
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        m_areafrac[idim].reset();
+        m_facecent[idim].reset();
+    }
+}
+
 const FabArray<EBCellFlagFab>&
 eb_aux_::getMultiEBCellFlagFab () const
 {
@@ -1176,7 +1193,7 @@ eb_aux_::getBndryCent () const
 }
 
 const MultiFab&
-eb_aux_::getBndryNorm () const
+eb_aux_::getBndryNormal () const
 {
     AMREX_ASSERT(m_bndrynorm != nullptr);
     return *m_bndrynorm;
@@ -1186,12 +1203,12 @@ Array<const MultiFab*, AMREX_SPACEDIM>
 eb_aux_::getAreaFrac () const
 {
     AMREX_ASSERT(m_areafrac[0] != nullptr);
-    return {AMREX_D_DECL(m_areafrac[0], m_areafrac[1], m_areafrac[2])};
+    return {AMREX_D_DECL(m_areafrac[0].get(), m_areafrac[1].get(), m_areafrac[2].get())};
 }
 
 Array<const MultiFab*, AMREX_SPACEDIM>
 eb_aux_::getFaceCent () const
 {
     AMREX_ASSERT(m_facecent[0] != nullptr);
-    return {AMREX_D_DECL(m_facecent[0], m_facecent[1], m_facecent[2])};
+    return {AMREX_D_DECL(m_facecent[0].get(), m_facecent[1].get(), m_facecent[2].get())};
 }

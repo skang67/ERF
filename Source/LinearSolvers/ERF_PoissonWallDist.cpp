@@ -1,4 +1,8 @@
+/**
+ * \file ERF_PoissonWallDist.cpp
+ */
 #include "ERF.H"
+#include "ERF_Constants.H"
 #include "ERF_Utils.H"
 #include "ERF_TerrainPoisson_3D_K.H"
 #include "ERF_TerrainMetrics.H"
@@ -7,6 +11,84 @@
 #include "AMReX_MLABecLaplacian.H"
 
 using namespace amrex;
+
+/**
+ * Nodal slab at k = klo on the 2D footprint of every box of z_nd, so that boxes
+ * that do not touch the surface (a BoxArray split in z, a refined level that stops
+ * above the ground) still hold the surface nodes once fill_surface_nodes has run.
+ *
+ * @param z_nd Nodal physical heights of the level
+ * @param klo  Lowest k index of the level's domain
+ */
+static MultiFab
+surface_slab (const MultiFab& z_nd, int klo)
+{
+    BoxList bl_surf = z_nd.boxArray().boxList();
+    for (auto& b : bl_surf) { b.setRange(2,klo); }
+    BoxArray ba_surf(std::move(bl_surf));
+    IntVect ng_surf = z_nd.nGrowVect(); ng_surf[2] = 0;
+    return MultiFab(ba_surf, z_nd.DistributionMap(), 1, ng_surf);
+}
+
+/**
+ * Stop unless every surface node, valid and x/y ghost, was gathered. The slab has
+ * no z ghosts, so the reduction runs over its own ghost vector.
+ *
+ * @param znd_surf Surface slab filled by fill_surface_nodes
+ */
+namespace erf_detail_PoissonWallDist {
+void
+assert_surface_gathered (const MultiFab& znd_surf)
+{
+    Real znd_max = ReduceMax(znd_surf, znd_surf.nGrowVect(),
+        [=] AMREX_GPU_HOST_DEVICE (Box const& bx, Array4<Real const> const& a) -> Real
+        {
+            Real m = std::numeric_limits<Real>::lowest();
+            amrex::Loop(bx, [&] (int i, int j, int k) { m = amrex::max(m, a(i,j,k)); });
+            return m;
+        });
+    ParallelAllReduce::Max(znd_max, ParallelContext::CommunicatorSub());
+    // Same threshold as fill_surface_nodes: a node interpolated from a stencil that still
+    // held bogus values is a fraction of bogus_large_value, not equal to it
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(znd_max < Real(0.5) * bogus_large_value,
+        "poisson_wall_dist: the surface nodes were not gathered onto every box");
+}
+} // namespace erf_detail_PoissonWallDist
+using namespace erf_detail_PoissonWallDist;
+
+/**
+ * The RANS wall distance at this level: the distance to the bottom wall from
+ * poisson_wall_dist, corrected for thin immersed bodies.  Does nothing when this
+ * level runs no RANS model.  init_stuff resets walldist to bogus_large_value
+ * whenever a level is made on new grids, so this runs at initialization (and on
+ * a restart) and again for each level a regrid adds or remakes.
+ *
+ * @param lev Level index
+ */
+void ERF::make_wall_dist (int lev)
+{
+    // The wall-face masks of the fraction-stress immersed wall law depend on the grids and the
+    // level's solid fraction, like the wall distance: rebuild them here too
+    if (solverChoice.if_fraction_stress) { make_ib_wall_face_masks_lev(lev); }
+
+    if (solverChoice.turbChoice[lev].rans_type == RANSType::None) { return; }
+
+    // Handle bottom boundary
+    poisson_wall_dist(lev);
+
+    // Correct the wall distance for immersed bodies
+    if (solverChoice.advChoice.have_zero_flux_faces) {
+        thinbody_wall_dist(walldist[lev],
+                           solverChoice.advChoice.zero_xflux,
+                           solverChoice.advChoice.zero_yflux,
+                           solverChoice.advChoice.zero_zflux,
+                           geom[lev],
+                           z_phys_cc[lev]);
+
+        // The correction is only applied on the valid region
+        fill_wall_dist_ghost_cells(*walldist[lev], geom[lev]);
+    }
+}
 
 /**
  * Calculate wall distances using the Poisson equation
@@ -18,6 +100,8 @@ using namespace amrex;
  * See Tucker, P. G. (2003). Differential equation-based wall distance
  * computation for DES and RANS. Journal of Computational Physics,
  * 190(1), 229–Real(248.) https://doi.org/Real(10.1016)/S0021-9991(03)00272-9
+ *
+ * @param lev Level index for the wall-distance solve
  */
 void ERF::poisson_wall_dist (int lev)
 {
@@ -32,40 +116,92 @@ void ERF::poisson_wall_dist (int lev)
         havewall = true;
     }
 
+    if (solverChoice.if_fraction_stress) {
+        // Fraction-stress immersed wall law: measure from the surface itself, so the RANS
+        // length scale and the wall law see the same geometry (ERF_ImmersedWallCell.H);
+        // erf.wall_dist_type does not apply (the surface is inside the domain)
+        Print() << "Calculating wall distance from the immersed surface (fraction-stress wall law)" << std::endl;
+        AMREX_ALWAYS_ASSERT(terrain_blanking[lev]);
+        const int klo = geom[lev].Domain().smallEnd(2);
+        const DistributionMapping& dm = walldist[lev]->DistributionMap();
+        BoxList bl2d = walldist[lev]->boxArray().boxList();
+        for (Box& b : bl2d) { b.setRange(2, klo); }
+        BoxArray ba_cols(std::move(bl2d));
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ba_cols.isDisjoint(),
+            "poisson_wall_dist: the immersed wall distance needs one box per column at each level");
+        ib_wall_height[lev] = std::make_unique<MultiFab>(ba_cols, dm, 1, 0);
+
+        // A fine level need not reach the surface or the top: bring the coarser level's wall
+        // height to this level's columns (piecewise constant) for the boxes that do not see it
+        std::unique_ptr<MultiFab> height_crse;
+        if (lev > 0) {
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ib_wall_height[lev-1],
+                "poisson_wall_dist: the immersed wall distance of a fine level needs the coarser level's");
+            const IntVect rr = refRatio(lev-1);
+            BoxArray cba2d = ba_cols; cba2d.coarsen(rr);
+            MultiFab tmp(cba2d, dm, 1, 0);
+            tmp.ParallelCopy(*ib_wall_height[lev-1], 0, 0, 1, IntVect(0), IntVect(0), geom[lev-1].periodicity());
+            height_crse = std::make_unique<MultiFab>(ba_cols, dm, 1, 0);
+            for (MFIter mfi(*height_crse); mfi.isValid(); ++mfi) {
+                auto const hf = height_crse->array(mfi);
+                auto const hc = tmp.const_array(mfi);
+                ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                {
+                    hf(i,j,k) = hc(amrex::coarsen(i,rr[0]), amrex::coarsen(j,rr[1]), amrex::coarsen(k,rr[2]));
+                });
+            }
+        }
+        immersed_wall_dist(*walldist[lev], *terrain_blanking[lev], *z_phys_nd[lev], *z_phys_cc[lev],
+                           geom[lev].Domain(), solverChoice.if_small_volfrac,
+                           ib_wall_height[lev].get(), height_crse.get());
+        fill_wall_dist_ghost_cells(*walldist[lev], geom[lev]);
+        return;
+    }
+
+
     auto const& geomdata = geom[lev];
     auto const& dxinv    = geomdata.InvCellSizeArray();
 
     auto const& zphys_arr = z_phys_nd[lev]->const_arrays();
+
+    const int klo = geomdata.Domain().smallEnd(2);
 
     if (havewall) {
 #if 1
         // Bypass wall dist calc in the trivial cases
 
         if (solverChoice.mesh_type == MeshType::ConstantDz) {
+            // Height above the bottom wall at prob_lo[2]
             Print() << "Directly calculating direct wall distance for constant dz" << std::endl;
-            const Real* prob_lo = geomdata.ProbLo();
-            const Real* dx = geomdata.CellSize();
+            const auto dx = geomdata.CellSizeArray();
             for (MFIter mfi(*walldist[lev]); mfi.isValid(); ++mfi) {
                 const Box& bx = mfi.validbox();
                 auto dist_arr = walldist[lev]->array(mfi);
                 ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
-                    dist_arr(i, j, k) = prob_lo[2] + (k + myhalf) * dx[2];
+                    dist_arr(i, j, k) = (k - klo + myhalf) * dx[2];
                 });
             }
+            fill_wall_dist_ghost_cells(*walldist[lev], geom[lev]);
             return;
         }
 
         if (solverChoice.mesh_type == MeshType::StretchedDz) {
+            // Height above the (flat) surface, read from the gathered surface slab so that
+            // boxes above the ground and split-in-z layouts see the surface node too
             Print() << "Directly calculating direct wall distance for stretched dz" << std::endl;
-            for (MFIter mfi(*walldist[lev],TileNoZ()); mfi.isValid(); ++mfi) {
+            MultiFab znd_surf = surface_slab(*z_phys_nd[lev], klo);
+            fill_surface_nodes(lev, znd_surf);
+            assert_surface_gathered(znd_surf);
+            for (MFIter mfi(*walldist[lev]); mfi.isValid(); ++mfi) {
                 const Box& bx = mfi.validbox();
                 auto dist_arr = walldist[lev]->array(mfi);
                 const auto zcc_arr = z_phys_cc[lev]->const_array(mfi);
-                const auto znd_arr = z_phys_nd[lev]->const_array(mfi);
+                const auto znd_arr = znd_surf.const_array(mfi);
                 ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
-                    dist_arr(i, j, k) = zcc_arr(i, j, k) - znd_arr(i, j, 0);
+                    dist_arr(i, j, k) = zcc_arr(i, j, k) - znd_arr(i, j, klo);
                 });
             }
+            fill_wall_dist_ghost_cells(*walldist[lev], geom[lev]);
             return;
         }
 #endif
@@ -73,6 +209,36 @@ void ERF::poisson_wall_dist (int lev)
     else
     {
         Error("No solid boundaries in the computational domain");
+    }
+
+    if (havewall && solverChoice.wall_dist_type == "terrain_height") {
+        // Height above the local surface projected on the surface normal:
+        // d = (z_cc - z_surf) / sqrt(1 + h_xi^2 + h_eta^2), exact for a
+        // plane, within a few percent of the true distance for hills with
+        // slopes below about 0.3, and free of any linear solve (cf. the
+        // terrain height used by the amr-wind immersed terrain and Kynema).
+        Print() << "Calculating wall distance from the terrain height (normal-projected)" << std::endl;
+        MultiFab znd_surf = surface_slab(*z_phys_nd[lev], klo);
+        fill_surface_nodes(lev, znd_surf);
+        assert_surface_gathered(znd_surf);
+
+        for (MFIter mfi(*walldist[lev]); mfi.isValid(); ++mfi) {
+            const Box& bx = mfi.validbox();
+            auto dist_arr = walldist[lev]->array(mfi);
+            const auto zcc_arr = z_phys_cc[lev]->const_array(mfi);
+            const auto znd_arr = znd_surf.const_array(mfi);
+            ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) {
+                Real z_surf = fourth * ( znd_arr(i,j,klo) + znd_arr(i+1,j,klo)
+                                       + znd_arr(i,j+1,klo) + znd_arr(i+1,j+1,klo) );
+                Real h_xi  = Compute_h_xi_AtKface (i, j, klo, dxinv, znd_arr);
+                Real h_eta = Compute_h_eta_AtKface(i, j, klo, dxinv, znd_arr);
+                Real dz_loc = zcc_arr(i,j,k) - z_surf;
+                dist_arr(i, j, k) = amrex::max(dz_loc / std::sqrt(one + h_xi*h_xi + h_eta*h_eta),
+                                               std::numeric_limits<Real>::epsilon());
+            });
+        }
+        fill_wall_dist_ghost_cells(*walldist[lev], geom[lev]);
+        return;
     }
 
     Print() << "Calculating Poisson wall distance for general terrain" << std::endl;
@@ -92,7 +258,7 @@ void ERF::poisson_wall_dist (int lev)
         phi.resize(1);   phi[0].define(ba_tmp[0], dm_tmp[0], 1, 1);
     }
 
-    rhs[0].setVal(-1.0);
+    rhs[0].setVal(1.0);
 
     auto const dom_lo = lbound(geom[lev].Domain());
     auto const dom_hi = ubound(geom[lev].Domain());
@@ -208,7 +374,7 @@ void ERF::poisson_wall_dist (int lev)
     // ****************************************************************************
     amrex::Array<amrex::LinOpBCType,AMREX_SPACEDIM> bc3d_lo, bc3d_hi;
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
-        if (geom[0].isPeriodic(dir)) {
+        if (geom[lev].isPeriodic(dir)) {
             bc3d_lo[dir] = LinOpBCType::Periodic;
             bc3d_hi[dir] = LinOpBCType::Periodic;
         } else {
@@ -261,9 +427,17 @@ void ERF::poisson_wall_dist (int lev)
     // and
     //   \nabla \cdot (h_zeta T (T^T \nabla \phi)) = -h_zeta
     // where T = inv(J), T^T is the transpose of inv(J)
+    //
+    // Posed as -div(beta grad phi) = +h_zeta, i.e. B = +1, the positive
+    // definite form MLABecLaplacian documents (B = -1 with f = -h_zeta is
+    // the same equation and gave the same iterates). Note: on a 3D fitted
+    // mesh with dx != dz this multigrid diverges (residual 18x after the
+    // first cycle, 1e10 by iteration 100) with or without semi-coarsening
+    // and independent of the box layout. Use erf.wall_dist_type =
+    // terrain_height there.
     // ****************************************************************************
     constexpr Real constA = zero;
-    constexpr Real constB = -one;
+    constexpr Real constB = one;
 
     MLABecLaplacian mlabec(geom_tmp, ba_tmp, dm_tmp, info);
 
@@ -301,10 +475,10 @@ void ERF::poisson_wall_dist (int lev)
 
     mlabec.setBCoeffs(0, GetArrOfConstPtrs(beta));
 
-    // Set RHS := -h_zeta
+    // Set RHS := +h_zeta (for -div(beta grad phi) = h_zeta)
     auto rhs_arr = rhs[0].arrays();
     ParallelFor(rhs[0], [=] AMREX_GPU_DEVICE(int b, int i, int j, int k) {
-        rhs_arr[b](i, j, k) = -Compute_h_zeta_AtCellCenter(i, j, k, dxinv, zphys_arr[b]);
+        rhs_arr[b](i, j, k) = Compute_h_zeta_AtCellCenter(i, j, k, dxinv, zphys_arr[b]);
     });
 #else
     mlabec.setBCoeffs(0, one);
@@ -421,16 +595,26 @@ void ERF::poisson_wall_dist (int lev)
         auto dist_arr = walldist[lev]->arrays();
 
         ParallelFor(*walldist[lev], [=] AMREX_GPU_DEVICE(int b, int i, int j, int k) {
-            Real dpdx{0}, dpdy{0}, dpdz{0};
-
-            dpdx = terrpoisson_flux_x(i, j, k, phi_arr[b], zphys_arr[b], dxinv[0]);
-            dpdy = terrpoisson_flux_y(i, j, k, phi_arr[b], zphys_arr[b], dxinv[1]);
-            if (k == dom_lo.z) {
-                dpdz = terrpoisson_flux_zlo_dir(i, j, k, phi_arr[b], zphys_arr[b], dxinv[0], dxinv[1]);
-            } else {
-                // This returns 0 at the wall, hence the need for the separate calc above
-                dpdz = terrpoisson_flux_z(i, j, k, phi_arr[b], zphys_arr[b], dxinv[0], dxinv[1]);
-            }
+            // Cell-centered gradient of phi in physical space: centered
+            // differences in computational space with the cell-center
+            // terrain metrics (chain rule for a mesh deformed in z only).
+            // The face fluxes used before sat half a cell below and beside
+            // the center, which overstated |grad phi| by dz/2 and shortened
+            // every distance by z dz / (2H) on a flat mesh (0.8 % for 64
+            // cells). The ghost cells of phi carry the Dirichlet (odd) value
+            // below the wall and even values elsewhere, so the stencil needs
+            // nothing beyond one ghost cell and the cell's own eight nodes.
+            const auto& p  = phi_arr[b];
+            const auto& zp = zphys_arr[b];
+            Real dpdxi   = myhalf * (p(i+1,j,k) - p(i-1,j,k)) * dxinv[0];
+            Real dpdeta  = myhalf * (p(i,j+1,k) - p(i,j-1,k)) * dxinv[1];
+            Real dpdzeta = myhalf * (p(i,j,k+1) - p(i,j,k-1)) * dxinv[2];
+            Real h_zeta  = Compute_h_zeta_AtCellCenter(i, j, k, dxinv, zp);
+            Real h_xi    = Compute_h_xi_AtCellCenter  (i, j, k, dxinv, zp);
+            Real h_eta   = Compute_h_eta_AtCellCenter (i, j, k, dxinv, zp);
+            Real dpdz = dpdzeta / h_zeta;
+            Real dpdx = dpdxi  - h_xi  * dpdz;
+            Real dpdy = dpdeta - h_eta * dpdz;
 
             Real magsqr_dphi = dpdx*dpdx + dpdy*dpdy + dpdz*dpdz;
             Real mag_dphi = std::sqrt(magsqr_dphi);
@@ -478,12 +662,101 @@ void ERF::poisson_wall_dist (int lev)
 
                 Real detJ = Compute_h_zeta_AtCellCenter(i, j, k, dxinv, zphys_arr[b]);
 
-                rhs_arr[b](i, j, k) = -detJ
-                                    + dxinv[0] * ( h_xi_xhi * phi_zeta_xhi - h_xi_xlo * phi_zeta_xlo)
-                                    + dxinv[1] * ( h_eta_yhi * phi_zeta_yhi - h_eta_ylo * phi_zeta_ylo)
-                                    + dxinv[2] * ( h_xi_zhi * phi_xi_zhi - h_xi_zlo * phi_xi_zlo
+                // same sign convention as the predictor: -div(beta grad phi) = detJ - cross terms
+                rhs_arr[b](i, j, k) = detJ
+                                    - dxinv[0] * ( h_xi_xhi * phi_zeta_xhi - h_xi_xlo * phi_zeta_xlo)
+                                    - dxinv[1] * ( h_eta_yhi * phi_zeta_yhi - h_eta_ylo * phi_zeta_ylo)
+                                    - dxinv[2] * ( h_xi_zhi * phi_xi_zhi - h_xi_zlo * phi_xi_zlo
                                                  + h_eta_zhi * phi_eta_zhi - h_eta_zlo * phi_eta_zlo);
             }
         });
     } // corrector loop
+
+    // The solve only fills the valid region, so fill the ghost cells here
+    fill_wall_dist_ghost_cells(*walldist[lev], geom[lev]);
+}
+
+/**
+ * Fill a one-node-thick nodal MultiFab at the bottom of the domain (k = domain lo) with the
+ * surface heights z_phys_nd of level lev, valid and x/y ghost nodes.  Nodes the level holds are
+ * copied; nodes it does not hold (a refined level that stops above the ground holds none) are
+ * interpolated from the coarser level's surface, recursively, the way the level's own mesh was
+ * built from the coarse one (node_bilinear_interp).  Nodes no level can supply stay at
+ * bogus_large_value.
+ *
+ * @param lev      Level index
+ * @param znd_surf Nodal MultiFab whose boxes all lie at k = domain lo
+ */
+void ERF::fill_surface_nodes (int lev, MultiFab& znd_surf)
+{
+    const IntVect ng = znd_surf.nGrowVect();
+    znd_surf.setVal(bogus_large_value);
+    znd_surf.ParallelCopy(*z_phys_nd[lev], 0, 0, 1, ng, ng, geom[lev].periodicity());
+    if (lev == 0) { return; }
+
+    Real zmax = ReduceMax(znd_surf, ng,
+        [=] AMREX_GPU_HOST_DEVICE (Box const& bx, Array4<Real const> const& a) -> Real
+        {
+            Real m = std::numeric_limits<Real>::lowest();
+            amrex::Loop(bx, [&] (int i, int j, int k) { m = amrex::max(m, a(i,j,k)); });
+            return m;
+        });
+    ParallelAllReduce::Max(zmax, ParallelContext::CommunicatorSub());
+    if (zmax < Real(0.5) * bogus_large_value) { return; }   // every node was there
+
+    const int klo = geom[lev].Domain().smallEnd(2);
+    BoxList bl_c = z_phys_nd[lev-1]->boxArray().boxList();
+    for (auto& b : bl_c) { b.setRange(2,klo); }
+    BoxArray ba_c(std::move(bl_c));
+    IntVect ng_c = z_phys_nd[lev-1]->nGrowVect(); ng_c[2] = 0;
+    MultiFab surf_c(ba_c, z_phys_nd[lev-1]->DistributionMap(), 1, ng_c);
+    fill_surface_nodes(lev-1, surf_c);
+
+    MultiFab surf_f(znd_surf.boxArray(), znd_surf.DistributionMap(), 1, ng);
+    InterpFromCoarseLevel(surf_f, ng, ng, surf_c, 0, 0, 1, geom[lev-1], geom[lev],
+                          refRatio(lev-1), &node_bilinear_interp, domain_bcs_type, BCVars::cons_bc);
+
+    for (MFIter mfi(znd_surf); mfi.isValid(); ++mfi) {
+        const Array4<Real      > s_a = znd_surf.array(mfi);
+        const Array4<Real const> f_a = surf_f.const_array(mfi);
+        const Real big = Real(0.5) * bogus_large_value;
+        ParallelFor(mfi.growntilebox(ng), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            if (s_a(i,j,k) >= big) { s_a(i,j,k) = f_a(i,j,k); }
+        });
+    }
+}
+
+/**
+ * Build the wall-face masks of the fraction-stress immersed wall law (see ERF_ImmersedWallCell.H)
+ * from the solid fraction of this level. The vertical momentum fluxes tau13 and tau23, the vertical
+ * diffusive fluxes of theta and TKE, and the matching coefficients of the implicit vertical solves
+ * are multiplied by them. Called from make_wall_dist, at start-up and on every regrid.
+ *
+ * @param lev Level index
+ */
+void ERF::make_ib_wall_face_masks_lev (int lev)
+{
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(solverChoice.mesh_type == MeshType::ConstantDz,
+        "erf.if_wall_form = fraction_stress needs a constant-dz mesh");
+    AMREX_ALWAYS_ASSERT(terrain_blanking[lev]);
+    const BoxArray& ba = grids[lev];
+    const DistributionMapping& dm = dmap[lev];
+    ib_wall_face13[lev] = std::make_unique<MultiFab>(convert(ba, IntVect(1,0,1)), dm, 1, 1);
+    ib_wall_face23[lev] = std::make_unique<MultiFab>(convert(ba, IntVect(0,1,1)), dm, 1, 1);
+    ib_wall_face33[lev] = std::make_unique<MultiFab>(convert(ba, IntVect(0,0,1)), dm, 1, 1);
+    ib_wall_hfx[lev]    = std::make_unique<MultiFab>(ba, dm, 1, 0);
+    ib_wall_hfx[lev]->setVal(zero);
+    if (solverChoice.moisture_indices.qv != MoistureComponentIndices::absent) {
+        ib_wall_qfx[lev] = std::make_unique<MultiFab>(ba, dm, 1, 0);
+        ib_wall_qfx[lev]->setVal(zero);
+    }
+    if (solverChoice.if_wall_tke) {
+        ib_wall_ktarget[lev] = std::make_unique<MultiFab>(ba, dm, 1, 0);
+        ib_wall_ktarget[lev]->setVal(-one);
+    }
+    make_ib_wall_face_masks(*terrain_blanking[lev], *ib_wall_face13[lev], *ib_wall_face23[lev],
+                            *ib_wall_face33[lev],
+                            geom[lev].Domain(), solverChoice.if_small_volfrac,
+                            solverChoice.if_wall_face_spacing, geom[lev].CellSize(2), solverChoice.if_z0);
 }

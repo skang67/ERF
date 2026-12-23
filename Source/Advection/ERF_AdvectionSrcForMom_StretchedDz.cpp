@@ -8,7 +8,7 @@ using namespace amrex;
 
 /**
  * Function for computing the advective tendency for the momentum equations
- * when using constant dz with no EB and no terrain-fitted coordinates.
+ * when using stretched dz with no EB and no terrain-fitted coordinates.
  *
  * @param[in] bxx box over which the x-momentum is updated
  * @param[in] bxy box over which the y-momentum is updated
@@ -21,12 +21,21 @@ using namespace amrex;
  * @param[in] w z-component of the velocity
  * @param[in] rho_u x-component of the momentum
  * @param[in] rho_v y-component of the momentum
- * @param[in] Omega component of the momentum normal to the z-coordinate surface
- * @param[in] mf_m map factor at cell centers
- * @param[in] mf_u map factor at x-faces
- * @param[in] mf_v map factor at y-faces
+ * @param[in] omega component of the momentum normal to the z-coordinate surface
+ * @param[in] cellSizeInv inverse of the grid spacing
+ * @param[in] stretched_dz_d device vector of vertical cell spacing
+ * @param[in] mf_mx x map factor at cell centers
+ * @param[in] mf_ux x map factor at x-faces
+ * @param[in] mf_vx x map factor at y-faces
+ * @param[in] mf_my y map factor at cell centers
+ * @param[in] mf_uy y map factor at x-faces
+ * @param[in] mf_vy y map factor at y-faces
  * @param[in] horiz_adv_type sets the spatial order to be used for lateral derivatives
  * @param[in] vert_adv_type  sets the spatial order to be used for vertical derivatives
+ * @param[in] horiz_upw_frac horizontal upwind blending fraction
+ * @param[in] vert_upw_frac vertical upwind blending fraction
+ * @param[in] lo_z_face minimum z-face k-index at this level
+ * @param[in] hi_z_face maximum z-face k-index at this level
  */
 void
 AdvectionSrcForMom_StretchedDz (const Box& bxx, const Box& bxy, const Box& bxz,
@@ -55,7 +64,7 @@ AdvectionSrcForMom_StretchedDz (const Box& bxx, const Box& bxy, const Box& bxz,
 {
     BL_PROFILE_VAR("AdvectionSrcForMom_StretchedDz", AdvectionSrcForMom_StretchedDz);
 
-    AMREX_ALWAYS_ASSERT(bxz.smallEnd(2) > 0);
+    AMREX_ALWAYS_ASSERT(bxz.smallEnd(2) > 0 || lo_z_face < 0);
 
     auto dxInv = cellSizeInv[0]; auto dyInv = cellSizeInv[1];
 
@@ -90,6 +99,7 @@ AdvectionSrcForMom_StretchedDz (const Box& bxx, const Box& bxy, const Box& bxz,
     // Inline with 2nd order for efficiency
     if (horiz_adv_type == AdvType::Centered_2nd && vert_adv_type == AdvType::Centered_2nd)
     {
+            const int n_dz = static_cast<int>(stretched_dz_d.size());
             ParallelFor(bxx, bxy, bxz,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
             {
@@ -146,7 +156,11 @@ AdvectionSrcForMom_StretchedDz (const Box& bxx, const Box& bxy, const Box& bxz,
 
                 Real mfsq = mf_mx(i,j,0) * mf_my(i,j,0);
 
-                Real dzInv = (k == 0) ? one / dz_ptr[k] : two/(dz_ptr[k] + dz_ptr[k-1]);
+                // dz_ptr holds cell widths (0 .. n_dz-1); when z is periodic (lo_z_face < 0),
+                // faces k == 0 and k == n_dz wrap across cells 0 and n_dz-1
+                Real dzInv = (k <= 0)    ? ((lo_z_face < 0) ? two / (dz_ptr[0] + dz_ptr[n_dz-1]) : one / dz_ptr[0]) :
+                             (k >= n_dz) ? ((lo_z_face < 0) ? two / (dz_ptr[0] + dz_ptr[n_dz-1]) : one / dz_ptr[n_dz-1]) :
+                                           two / (dz_ptr[k] + dz_ptr[k-1]);
 
                 Real advectionSrc = (xflux_hi - xflux_lo) * dxInv * mfsq
                                   + (yflux_hi - yflux_lo) * dyInv * mfsq

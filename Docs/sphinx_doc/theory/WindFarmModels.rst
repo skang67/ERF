@@ -119,7 +119,7 @@ with
 .. math::
     \sigma_e = \frac{\overline{u}_0}{3KL}\left[\left(\frac{2KL}{\overline{u}_0} + \sigma_0^2\right)^{\frac{3}{2}} - \sigma_0^3\right]
 
-where :math:`N_{ij}` is the number of turbines in cell :math:`(i,j)`, :math:`c_t` is the thrust coefficient, :math:`r_0` is the rotor radius, :math:`\overline{u}_0` is the mean advection velocity at hub height, :math:`h` is the hub height, :math:`\sigma_0 \approx 1.7 r_0` [`Volker et al. 2017`_] is a length scale that accounts for near-wake expansion, :math:`L` is the downstream distance that the wake travels within the cell approximated as a fraction of the cell size, :math:`K` is the turbulence eddy diffusivity (:math:`m^2/s`), :math:`\Delta x` and :math:`\Delta y` are the mesh sizes in the horizontal directions, and :math:`\phi(k)` is the wind direction with respect to the x-axis. :math:`\overline{u}_{i,h}` and :math:`\overline{u'}_{i,h}` are the mean and the fluctuating values of the velocity components (subscript :math:`i` is the direction index) at the hub height :math:`h`, :math:`A_r = \pi r^2` is the swept area of the rotor and :math:`\rho` is the density of air.
+where :math:`N_{ij}` is the number of turbines in cell :math:`(i,j)`, :math:`c_t` is the thrust coefficient, :math:`r_0` is the rotor radius, :math:`\overline{u}_0` is the mean advection velocity at hub height, :math:`h` is the hub height, :math:`\sigma_0 \approx 1.7 r_0` [`Volker et al. 2017`_] is a length scale that accounts for near-wake expansion, :math:`L` is the downstream distance that the wake travels within the cell approximated as a fraction of the cell size, :math:`K` is the turbulence eddy diffusivity (:math:`m^2/s`), :math:`\Delta x` and :math:`\Delta y` are the cell sizes in the horizontal directions, and :math:`\phi(k)` is the wind direction with respect to the x-axis. :math:`\overline{u}_{i,h}` and :math:`\overline{u'}_{i,h}` are the mean and the fluctuating values of the velocity components (subscript :math:`i` is the direction index) at the hub height :math:`h`, :math:`A_r = \pi r^2` is the swept area of the rotor and :math:`\rho` is the density of air.
 
 The EWP model does not have a concept of intersected area by the turbine rotor like the Fitch model (see :ref:`Fitch model`). The exponential factor in the source terms for the velocities models the effect of the rotor for the momentum sinks (see Fig. :numref:`fig:WindTurbine_EWP`), and the turbulent kinetic energy source term only depends on the density, hub-height mean velocities and fluctuations, and the total swept area of the rotor :math:`A_r`.
 
@@ -173,6 +173,20 @@ where :math:`dA` is the area of the actuator disk in the mesh cell (see Fig. :nu
 
     \frac{\partial v}{\partial t} = -2(\mathbf{U}_\infty \cdot \mathbf{n})^2 a (1 - a)\frac{\Delta A}{\Delta x\Delta y\Delta z} \sin{\phi}.
 
+The cells that the actuator disk passes through are marked as the staircase of cells cut by the
+plane of the disk, so that the disk crosses each marked cell once. The area :math:`\Delta A`
+assigned to a marked cell is therefore :math:`\Delta z` times the mean chord of a line with
+in-plane normal :math:`\mathbf{n} = (n_x, n_y)` across a :math:`\Delta x` by :math:`\Delta y`
+cell,
+
+.. math::
+
+    \Delta A = \frac{\Delta x \Delta y \Delta z}{|n_x| \Delta x + |n_y| \Delta y}.
+
+This reduces to :math:`\Delta y \Delta z` for a disk facing the `x` direction and to
+:math:`\Delta x \Delta z` for a disk facing the `y` direction, and summing it over the marked
+cells recovers the swept area :math:`\pi R^2` of the disk at any angle in between.
+
 .. _fig:ActuatorDisk_Schematic:
 
 .. figure:: ../figures/ActuatorDisk_Schematic.png
@@ -191,9 +205,6 @@ where :math:`dA` is the area of the actuator disk in the mesh cell (see Fig. :nu
 
 .. _`Wind Energy Handbook 2nd edition`: https://www.wiley.com/en-us/Wind+Energy+Handbook%2C+2nd+Edition-p-9781119993926
 
-.. _Inputs:
-
-
 .. _generalized_actuator_disk_model:
 
 Generalized actuator disk model
@@ -208,7 +219,7 @@ The generalized actuator model (GAD) based on blade element theory (`Mirocha et.
    \frac{\partial v}{\partial t} &= -\frac{F_y}{\rho \Delta x\Delta y\Delta z} \\
    \frac{\partial w}{\partial t} &= -\frac{F_z}{\rho \Delta x\Delta y\Delta z},
 
-where :math:`\rho` is the density of air in the cell, and :math:`\Delta x, \Delta y, \Delta z` are the mesh spacing in the x, y, and z directions. The forces on the GAD are given by:
+where :math:`\rho` is the density of air in the cell, and :math:`\Delta x, \Delta y, \Delta z` are the grid spacing in the x, y, and z directions. The forces on the GAD are given by:
 
 .. math::
    :label: GAD_forces
@@ -329,6 +340,81 @@ An iterative procedure is needed to compute the source terms, and is as follows:
 .. _`details of the blade geometry`: https://github.com/NREL/openfast-turbine-models/blob/main/IEA-scaled/NREL-2.8-127/20_monolithic_opt2/OpenFAST/NREL-2p8-127_AeroDyn15_blade.dat
 .. _`sectional coefficients of the airfoil cross sections` : https://github.com/NREL/openfast-turbine-models/tree/main/IEA-scaled/NREL-2.8-127/20_monolithic_opt2/OpenFAST/Airfoils
 
+.. _sec:WindFarmPower:
+
+Power output of the wind farm
+------------------------------------------------------------
+
+All four models compute the power output of the wind farm from the
+power curve of the wind turbine, i.e. the table of wind speed vs. power production given in
+``erf.windfarm_spec_table`` (see :ref:`Inputs<sec:WindFarmInputs>`). They differ in the velocity
+at which the power curve is evaluated.
+
+Simplified and generalized actuator disk models
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The power output is computed at every level 0 time step. The steps are as follows.
+
+1. For each turbine :math:`i`, compute the average freestream velocity :math:`\overline{U}_i` over the
+   :math:`N_i` mesh cells marked by its freestream velocity sampling disk, which is at a distance of :math:`d`
+   upstream of the turbine actuator disk (see Fig. :numref:`fig:ActuatorDisk_Sampling`)
+
+   .. math::
+
+      \overline{U}_i = \frac{1}{N_i}\sum_{n=1}^{N_i}\sqrt{u_n^2 + v_n^2},
+
+   where :math:`u_n` and :math:`v_n` are the horizontal components of velocity for the cell :math:`n`.
+   Note that these are the face-based (staggered) velocities and not the cell-centered velocities -- for
+   a cell with indices :math:`(i,j,k)`, :math:`u_n` is the x-velocity on its low-side x-face
+   :math:`(i-1/2,j,k)` and :math:`v_n` is the y-velocity on its low-side y-face :math:`(i,j-1/2,k)`.
+   Hence, :math:`\overline{U}_i` will differ slightly from the value computed using the cell-centered
+   ``x_velocity`` and ``y_velocity`` in the plotfiles, which are the averages of the velocities on the
+   two opposite faces of the cell.
+
+2. Compute the power output of the turbine, :math:`P_i`, by linear interpolation of the power curve at the
+   average freestream velocity. If :math:`U_m \le \overline{U}_i \le U_{m+1}`, where :math:`U_m` and :math:`P_m`
+   are the wind speed and power in the :math:`m^\text{th}` entry of the table, then
+
+   .. math::
+
+      P_i = P_m + \left(P_{m+1}-P_m\right)\frac{\overline{U}_i - U_m}{U_{m+1}-U_m}.
+
+   If the average freestream velocity is outside the range of wind speeds in the table, the power is
+   linearly extrapolated using the two nearest entries of the table, and then limited to the range
+   :math:`[0, P_\text{max}]`, where :math:`P_\text{max}` is the maximum power in the table. Hence, a turbine
+   below the cut-in wind speed does not produce negative power. A turbine whose sampling disk does not
+   contain any mesh cells (:math:`N_i = 0`, for example, when the sampling disk is outside the domain) has no
+   freestream velocity, and does not contribute to the total power output.
+
+3. Sum the power output of all the :math:`N_t` turbines to get the total power output of the wind farm
+
+   .. math::
+
+      P_\text{total} = \sum_{i=1}^{N_t} P_i.
+
+The time and the total power output (in kW, the units of the power curve) are written to the file
+``power_output_SimpleAD.txt`` for the simplified actuator disk model and ``power_output_GeneralAD.txt`` for the
+generalized actuator disk model. With mesh refinement (``amr.max_level >= 1``), the power output is computed
+and written only on level 0 (the coarsest level), using the level 0 velocity field, so that the file has one
+line per level 0 time step.
+
+Fitch and EWP models
+~~~~~~~~~~~~~~~~~~~~
+
+The Fitch and EWP models have no upstream sampling disk. In each column with turbines, the power curve is
+evaluated at the velocity of the one cell that contains the hub height, and the result is multiplied by the
+number of turbines in that cell. The velocity magnitude is :math:`\sqrt{u^2 + v^2}` for the Fitch model and
+:math:`\sqrt{u^2 + v^2 + w^2}` for the EWP model, using the same face-based velocities as above. The power is
+computed after the turbine source terms have been applied to the velocity in that time step, so it is evaluated
+at the local velocity at the turbine, not at a freestream velocity. The interpolation of the power curve is the
+same as in step 2 above, except that the extrapolated power outside the range of the table is not limited, so a
+velocity below the cut-in wind speed gives negative power. The total power output of the wind farm is written to
+``power_output_Fitch.txt`` or ``power_output_EWP.txt``. The power output is computed and written on every level
+and at every time step of that level, so with mesh refinement (``amr.max_level >= 1``) the file has several lines
+per level 0 time step.
+
+.. _sec:WindFarmInputs:
+
 Inputs for wind farm parametrization models
 ------------------------------------------------------------
 
@@ -336,7 +422,7 @@ The following are the inputs required for wind farm simulations.
 
 .. code-block:: cpp
 
-    // The parametrization model - Fitch, EWP, SimpleActuatorDisk
+    // The parametrization model - Fitch, EWP, SimpleAD, GeneralAD
     erf.windfarm_type = "Fitch"
 
     // How are the turbine locations specified? - using latitude-longitude
@@ -393,7 +479,7 @@ The following are the inputs required for wind farm simulations.
 .. _`NREL-2p8-127_AeroDyn15_blade.dat`: https://github.com/NREL/openfast-turbine-models/blob/main/IEA-scaled/NREL-2.8-127/20_monolithic_opt2/OpenFAST/NREL-2p8-127_AeroDyn15_blade.dat
 .. _`Airfoils`: https://github.com/NREL/openfast-turbine-models/tree/main/IEA-scaled/NREL-2.8-127/20_monolithic_opt2/OpenFAST/Airfoils
 
-1. ``erf.windfarm_type`` has to be one of the supported models - ``Fitch``, ``EWP``, ``SimpleActuatorDisk``.
+1. ``erf.windfarm_type`` has to be one of the supported models - ``Fitch``, ``EWP``, ``SimpleAD``, ``GeneralAD``.
 2. ``erf.windfarm_loc_type`` is a variable to specify how the wind turbine locations in the wind farm is specified. If using the latitude and longitude of the turbine location, this has to be ``lat_lon`` or if using x and y coordinates to specify the turbine locations, this input is ``x_y``.
 
    - If using ``lat_lon`` format, ``erf.windfarm_x_shift`` and ``erf.windfarm_y_shfit`` specifies the shift of the bounding box of the wind farm from the x and y axes, so as to place the wind farm sufficiently inside the domain to avoid inflow boundary effects.
@@ -415,7 +501,7 @@ The following are the inputs required for wind farm simulations.
         36.0171171171 -99.0168 1
         35.7828828829 -98.9705333333 1
 
-   - For the x-y format, an example is as below. Each line specifies the x and y coordinates of the wind turbine location in metres
+   - For the x-y format, an example is as below. Each line specifies the x and y coordinates of the wind turbine location in meters
 
      .. code-block:: cpp
 
@@ -445,7 +531,7 @@ The second line gives the height in meters of the turbine hub, the diameter in
 meters of the rotor, the standing thrust coefficient, and the nominal power of the turbine in MW.
 The remaining lines (four in this case) contain the three values of: wind speed (m/s), thrust coefficient, and power production in kW.
 
-.. _Outputs:
+.. _sec:WindFarmOutputs:
 
 Outputs
 ----------

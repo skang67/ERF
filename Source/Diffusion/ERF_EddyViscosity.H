@@ -7,16 +7,15 @@
 #include "ERF_SurfaceLayer.H"
 #include "ERF_DataStruct.H"
 #include "ERF_IndexDefines.H"
-#include "ERF_Constants.H"
+#include "ERF_NumericalConstants.H"
 #include "ERF_EOS.H"
 #include "ERF_EB.H"
 
-#ifdef ERF_USE_SHOC
-#include "ERF_ShocInterface.H"
-#endif
+namespace mynnedmf { class MYNNEDMFState; }
 
+/** Compute turbulent viscosity and related flux fields for the configured turbulence model. */
 void
-ComputeTurbulentViscosity (amrex::Real dt,
+ComputeTurbulentViscosity (double dt,
                            const amrex::MultiFab& xvel ,
                            const amrex::MultiFab& yvel ,
                            amrex::Vector<std::unique_ptr<amrex::MultiFab>>& Tau_lev,
@@ -30,6 +29,8 @@ ComputeTurbulentViscosity (amrex::Real dt,
                            const amrex::Geometry& geom,
                            amrex::Vector<std::unique_ptr<amrex::MultiFab>>& mapfac,
                            const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                           const std::unique_ptr<amrex::MultiFab>& z_sfc_nd,
+                           const std::unique_ptr<amrex::MultiFab>& z_phys_cc,
                            const SolverChoice& solverChoice,
                            std::unique_ptr<SurfaceLayer>& SurfLayer,
                            const amrex::MultiFab* z_0,
@@ -38,15 +39,22 @@ ComputeTurbulentViscosity (amrex::Real dt,
                            int level,
                            const amrex::BCRec* bc_ptr,
                            const eb_& ebfact,
-                           bool vert_only = false);
+                           bool vert_only = false,
+                           const amrex::MultiFab* qheating_rates = nullptr,
+                           const amrex::MultiFab* terrain_blank = nullptr,
+                           const amrex::MultiFab* forest_drag = nullptr,
+                           const amrex::MultiFab* Q_fire_atm = nullptr,
+                           mynnedmf::MYNNEDMFState* mynnedmf_state = nullptr);
 
+/** Compute LES turbulent viscosity and dissipation.
+ *
+ * No subgrid heat flux is stored: Hfx3 is z-nodal and the theta diffusion of each RK stage
+ * writes its face fluxes there (ERF_ComputeTurbulentViscosity.cpp, ERF_TurbKESources.H).
+ */
 void
 ComputeTurbulentViscosityLES (amrex::Vector<std::unique_ptr<amrex::MultiFab>>& Tau_lev,
                               const amrex::MultiFab& cons_in,
                               amrex::MultiFab& eddyViscosity,
-                              amrex::MultiFab& Hfx1,
-                              amrex::MultiFab& Hfx2,
-                              amrex::MultiFab& Hfx3,
                               amrex::MultiFab& Diss,
                               const amrex::Geometry& geom,
                               bool use_terrain_fitted_coords,
@@ -59,6 +67,37 @@ ComputeTurbulentViscosityLES (amrex::Vector<std::unique_ptr<amrex::MultiFab>>& T
                               const amrex::MultiFab* xvel = nullptr,
                               const amrex::MultiFab* yvel = nullptr);
 
+/**
+ * Compute the RANS eddy viscosity, length scale and dissipation (k-eqn, Axell & Liungman 2001).
+ * ib_blank is the solid fraction of the fraction-stress immersed wall law (else nullptr), and
+ * flat_wall_diss (erf.if_flat_wall_dissipation) makes its partial wall cells dissipate with the
+ * length of flat ground's first cell. Declared here for the unit tests; ComputeTurbulentViscosity
+ * is the caller in the code.
+ */
+void
+ComputeTurbulentViscosityRANS (int level,
+                               amrex::Vector<std::unique_ptr<amrex::MultiFab>>& Tau_lev,
+                               const amrex::MultiFab& cons_in,
+                               const amrex::MultiFab& wdist,
+                               amrex::MultiFab& eddyViscosity,
+                               amrex::MultiFab& Diss,
+                               const amrex::Geometry& geom,
+                               bool use_terrain_fitted_coords,
+                               const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                               const TurbChoice& turbChoice,
+                               const amrex::Real const_grav,
+                               std::unique_ptr<SurfaceLayer>& SurfLayer,
+                               const amrex::MultiFab* z_0,
+                               const CanopyTurbulence& canopy,
+                               const amrex::MultiFab* forest_drag,
+                               const amrex::MultiFab* ib_blank = nullptr,
+                               bool flat_wall_diss = false,
+                               amrex::Real ib_small_volfrac = amrex::Real(0.005),
+                               amrex::Real ib_z0 = amrex::Real(0.0),
+                               const amrex::MultiFab* xvel = nullptr,
+                               const amrex::MultiFab* yvel = nullptr);
+
+/** Compute LES turbulent viscosity and heat fluxes for embedded-boundary cells. */
 void
 ComputeTurbulentViscosityLES_EB (amrex::Vector<std::unique_ptr<amrex::MultiFab>>& Tau_lev,
                               const amrex::MultiFab& cons_in,
@@ -77,6 +116,20 @@ ComputeTurbulentViscosityLES_EB (amrex::Vector<std::unique_ptr<amrex::MultiFab>>
                               const amrex::MultiFab* xvel = nullptr,
                               const amrex::MultiFab* yvel = nullptr);
 
+/**
+ * Compute twice-contracted strain-rate magnitude from stress-like strain components.
+ *
+ * @param[in] i cell-centered i-index
+ * @param[in] j cell-centered j-index
+ * @param[in] k cell-centered k-index
+ * @param[in] tau11 11 strain component
+ * @param[in] tau22 22 strain component
+ * @param[in] tau33 33 strain component
+ * @param[in] tau12 12 strain component
+ * @param[in] tau13 13 strain component
+ * @param[in] tau23 23 strain component
+ * @return S_mn S_mn at cell centers
+ */
 AMREX_GPU_DEVICE
 AMREX_FORCE_INLINE
 amrex::Real
@@ -104,6 +157,38 @@ ComputeSmnSmn (int& i, int& j, int& k,
     return SmnSmn;
 }
 
+/** The six strain components ComputeSmnSmn reads, as const arrays of one box. */
+struct StrainArrays {
+    amrex::Array4<amrex::Real const> tau11, tau22, tau33, tau12, tau13, tau23;
+};
+
+/** Strain arrays of the box of mfi from the Tau_lev container (tau11..tau23 of TauType). */
+inline StrainArrays
+strain_arrays (amrex::Vector<std::unique_ptr<amrex::MultiFab>>& Tau_lev, const amrex::MFIter& mfi)
+{
+    return { Tau_lev[TauType::tau11]->const_array(mfi), Tau_lev[TauType::tau22]->const_array(mfi),
+             Tau_lev[TauType::tau33]->const_array(mfi), Tau_lev[TauType::tau12]->const_array(mfi),
+             Tau_lev[TauType::tau13]->const_array(mfi), Tau_lev[TauType::tau23]->const_array(mfi) };
+}
+
+/**
+ * Compute twice-contracted strain-rate magnitude for embedded-boundary cells.
+ *
+ * @param[in] i cell-centered i-index
+ * @param[in] j cell-centered j-index
+ * @param[in] k cell-centered k-index
+ * @param[in] tau11 11 strain component
+ * @param[in] tau22 22 strain component
+ * @param[in] tau33 33 strain component
+ * @param[in] tau12 12 strain component
+ * @param[in] tau13 13 strain component
+ * @param[in] tau23 23 strain component
+ * @param[in] c_cflag cell-centered EB flags
+ * @param[in] u_cflag x-face EB flags
+ * @param[in] v_cflag y-face EB flags
+ * @param[in] w_cflag z-face EB flags
+ * @return S_mn S_mn at uncovered cell centers
+ */
 AMREX_GPU_DEVICE
 AMREX_FORCE_INLINE
 amrex::Real
@@ -198,6 +283,17 @@ ComputeSmnSmn_EB (int& i, int& j, int& k,
     return SmnSmn;
 }
 
+/**
+ * Compute horizontal two-dimensional strain-rate magnitude.
+ *
+ * @param[in] i cell-centered i-index
+ * @param[in] j cell-centered j-index
+ * @param[in] k cell-centered k-index
+ * @param[in] tau11 11 strain component
+ * @param[in] tau22 22 strain component
+ * @param[in] tau12 12 strain component
+ * @return horizontal S_mn S_mn contribution
+ */
 AMREX_GPU_DEVICE
 AMREX_FORCE_INLINE
 amrex::Real

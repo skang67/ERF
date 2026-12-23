@@ -1,3 +1,6 @@
+/**
+ * \file ERF_SolverUtils.H
+ */
 #ifndef ERF_SOLVER_UTILS_H_
 #define ERF_SOLVER_UTILS_H_
 
@@ -8,6 +11,10 @@ using namespace amrex;
 /**
  * Define the domain boundary conditions for the (optional) Poisson solve
  * if we want to enforce that the initial conditions satisfy the constraint
+ *
+ * @param lev_geom Geometry used to identify periodic low-side boundaries
+ * @param l_domain_bc_type Domain boundary-condition names
+ * @return Low-side linear-operator boundary condition in each direction
  */
 inline Array<LinOpBCType,AMREX_SPACEDIM>
 get_lo_projection_bc (Geometry const& lev_geom,
@@ -30,6 +37,13 @@ get_lo_projection_bc (Geometry const& lev_geom,
     return r;
 }
 
+/**
+ * Define high-side domain boundary conditions for the projection solve.
+ *
+ * @param lev_geom Geometry used to identify periodic high-side boundaries
+ * @param l_domain_bc_type Domain boundary-condition names
+ * @return High-side linear-operator boundary condition in each direction
+ */
 inline Array<LinOpBCType,AMREX_SPACEDIM>
 get_hi_projection_bc (Geometry const& lev_geom,
                       Array<std::string,2*AMREX_SPACEDIM> l_domain_bc_type)
@@ -53,6 +67,15 @@ get_hi_projection_bc (Geometry const& lev_geom,
 
 #ifdef ERF_USE_FFT
 
+/**
+ * Define FFT boundary conditions on the specified solve box.
+ *
+ * @param lev_geom Geometry for the full level domain
+ * @param l_domain_bc_type Domain boundary-condition names
+ * @param bounding_box Box covered by the FFT solve
+ * @param use_real_bcs Whether real lateral boundary conditions are active
+ * @return Low/high FFT boundary-condition pair in each direction
+ */
 inline Array<std::pair<FFT::Boundary,FFT::Boundary>,AMREX_SPACEDIM>
 get_fft_bc (Geometry const& lev_geom,
             Array<std::string,2*AMREX_SPACEDIM> l_domain_bc_type,
@@ -64,46 +87,38 @@ get_fft_bc (Geometry const& lev_geom,
 
     for (int dir = 0; dir <= 2; dir++)
     {
-        auto bc_type_lo = l_domain_bc_type[Orientation(dir,Orientation::low)];
-        if ( lev_geom.isPeriodic(dir) &&
-            (lev_geom.Domain().smallEnd(dir) == bounding_box.smallEnd(dir)) )
+        const bool on_lo = (lev_geom.Domain().smallEnd(dir) == bounding_box.smallEnd(dir));
+        const bool on_hi = (lev_geom.Domain().bigEnd(dir)   == bounding_box.bigEnd(dir));
+
+        // A direction is periodic only if the region spans it.  A region that reaches one end
+        // of a periodic direction only has coarse cells across the other end, so both of its
+        // faces are Neumann faces (AMReX's FFT solvers need both ends periodic or neither).
+        if (lev_geom.isPeriodic(dir) && on_lo && on_hi)
         {
-            first = FFT::Boundary::periodic;
-             // amrex::Print() << "SETTING FIRST OF " << dir << " TO PERIODIC " << std::endl;
+            r[dir] = std::make_pair(FFT::Boundary::periodic, FFT::Boundary::periodic);
+            continue;
         }
 
-        else if ( (lev_geom.Domain().smallEnd(dir) == bounding_box.smallEnd(dir)) &&
-                  (bc_type_lo == "Outflow" || bc_type_lo == "Open") && (dir == 2 || !use_real_bcs) )
+        auto bc_type_lo = l_domain_bc_type[Orientation(dir,Orientation::low)];
+        if ( on_lo && !lev_geom.isPeriodic(dir) &&
+             (bc_type_lo == "Outflow" || bc_type_lo == "Open") && (dir == 2 || !use_real_bcs) )
         {
             first = FFT::Boundary::odd;
-             // amrex::Print() << "SETTING FIRST OF " << dir << " TO ODD " << std::endl;
         }
-
         else
         {
             first = FFT::Boundary::even;
-            // amrex::Print() << "SETTING FIRST OF " << dir << " TO EVEN " << std::endl;
         }
 
         auto bc_type_hi = l_domain_bc_type[Orientation(dir,Orientation::high)];
-        if ( lev_geom.isPeriodic(dir) &&
-            (lev_geom.Domain().bigEnd(dir) == bounding_box.bigEnd(dir)) )
-        {
-            second = FFT::Boundary::periodic;
-             // amrex::Print() << "SETTING SECOND OF " << dir << " TO PERIODIC " << std::endl;
-        }
-
-        else if ( (lev_geom.Domain().bigEnd(dir) == bounding_box.bigEnd(dir)) &&
-                  (bc_type_hi == "Outflow" || bc_type_hi == "Open") && (dir == 2 || !use_real_bcs) )
+        if ( on_hi && !lev_geom.isPeriodic(dir) &&
+             (bc_type_hi == "Outflow" || bc_type_hi == "Open") && (dir == 2 || !use_real_bcs) )
         {
             second = FFT::Boundary::odd;
-             // amrex::Print() << "SETTING SECOND OF " << dir << " TO ODD " << std::endl;
         }
-
         else
         {
             second = FFT::Boundary::even;
-            // amrex::Print() << "SETTING SECOND OF " << dir << " TO EVEN " << std::endl;
         }
 
         r[dir] = std::make_pair(first,second);

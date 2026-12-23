@@ -4,13 +4,29 @@
 
 using namespace amrex;
 
+namespace {
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real stretched_face_dz_inv (const Real* dz_ptr, int nz_dz, int k, bool z_periodic) noexcept
+{
+    if (z_periodic) {
+        const int k_hi = (k % nz_dz + nz_dz) % nz_dz;
+        const int k_lo = ((k - 1) % nz_dz + nz_dz) % nz_dz;
+        return two / (dz_ptr[k_hi] + dz_ptr[k_lo]);
+    }
+    return (k <= 0)     ? one / dz_ptr[0]
+         : (k >= nz_dz) ? one / dz_ptr[nz_dz - 1]
+                        : two / (dz_ptr[k] + dz_ptr[k - 1]);
+}
+} // namespace
+
 /**
- * Function for computing the strain rates with terrain.
+ * Function for computing the strain rates on a stretched grid.
  *
  * @param[in] bxcc cell center box for tau_ii
  * @param[in] tbxxy nodal xy box for tau_12
  * @param[in] tbxxz nodal xz box for tau_13
  * @param[in] tbxyz nodal yz box for tau_23
+ * @param[in] domain computational domain
  * @param[in] u x-direction velocity
  * @param[in] v y-direction velocity
  * @param[in] w z-direction velocity
@@ -24,7 +40,7 @@ using namespace amrex;
  * @param[out] tau31 31 strain
  * @param[out] tau32 32 strain
  * @param[in] bc_ptr container with boundary condition types
- * @param[in] stretched_dz_d array of vertical mesh spacings
+ * @param[in] stretched_dz_d array of vertical grid spacings
  * @param[in] dxInv inverse cell size array
  * @param[in] mf_mx map factor at cell center
  * @param[in] mf_ux map factor at x-face
@@ -67,47 +83,54 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
 
     auto dz_ptr = stretched_dz_d.data();
 
+    // There is one dz per cell, so the valid indices of dz_ptr are [0,nz_dz-1].
+    // The z-nodal loops below run over faces and therefore reach k == nz_dz on
+    // the top plane of the domain -- guard the high end just as we do the low
+    // end, assuming the ghost cell has the same dz as the adjacent interior cell.
+    const int nz_dz = static_cast<int>(stretched_dz_d.size());
+    const bool z_periodic = (bc_ptr[BCVars::xvel_bc].lo(2) == ERFBCType::int_dir);
+
     // Dirichlet on left or right plane
     bool xl_v_dir = ( (bc_ptr[BCVars::yvel_bc].lo(0) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::yvel_bc].lo(0) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::yvel_bc].lo(0) == ERFBCType::ext_dir_ingested) );
-         xl_v_dir = ( xl_v_dir && (tbxxy.smallEnd(0) == domain_xy.smallEnd(0)) );
+         xl_v_dir = ( xl_v_dir && (tbxxy.smallEnd(0) <= domain_xy.smallEnd(0)) && (tbxxy.bigEnd(0) >= domain_xy.smallEnd(0)) );
 
     bool xh_v_dir = ( (bc_ptr[BCVars::yvel_bc].hi(0) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::yvel_bc].hi(0) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::yvel_bc].hi(0) == ERFBCType::ext_dir_ingested) );
-         xh_v_dir = ( xh_v_dir && (tbxxy.bigEnd(0) == domain_xy.bigEnd(0)) );
+         xh_v_dir = ( xh_v_dir && (tbxxy.smallEnd(0) <= domain_xy.bigEnd(0)) && (tbxxy.bigEnd(0) >= domain_xy.bigEnd(0)) );
 
     bool xl_w_dir = ( (bc_ptr[BCVars::zvel_bc].lo(0) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::zvel_bc].lo(0) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::zvel_bc].lo(0) == ERFBCType::ext_dir_ingested) );
-         xl_w_dir = ( xl_w_dir && (tbxxz.smallEnd(0) == domain_xz.smallEnd(0)) );
+         xl_w_dir = ( xl_w_dir && (tbxxz.smallEnd(0) <= domain_xz.smallEnd(0)) && (tbxxz.bigEnd(0) >= domain_xz.smallEnd(0)) );
 
     bool xh_w_dir = ( (bc_ptr[BCVars::zvel_bc].hi(0) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::zvel_bc].hi(0) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::zvel_bc].hi(0) == ERFBCType::ext_dir_ingested) );
-         xh_w_dir = ( xh_w_dir && (tbxxz.bigEnd(0) == domain_xz.bigEnd(0)) );
+         xh_w_dir = ( xh_w_dir && (tbxxz.smallEnd(0) <= domain_xz.bigEnd(0)) && (tbxxz.bigEnd(0) >= domain_xz.bigEnd(0)) );
 
     // Dirichlet on front or back plane
     bool yl_u_dir = ( (bc_ptr[BCVars::xvel_bc].lo(1) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::xvel_bc].lo(1) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::xvel_bc].lo(1) == ERFBCType::ext_dir_ingested) );
-         yl_u_dir = ( yl_u_dir && (tbxxy.smallEnd(1) == domain_xy.smallEnd(1)) );
+         yl_u_dir = ( yl_u_dir && (tbxxy.smallEnd(1) <= domain_xy.smallEnd(1)) && (tbxxy.bigEnd(1) >= domain_xy.smallEnd(1)) );
 
     bool yh_u_dir = ( (bc_ptr[BCVars::xvel_bc].hi(1) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::xvel_bc].hi(1) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::xvel_bc].hi(1) == ERFBCType::ext_dir_ingested) );
-         yh_u_dir = ( yh_u_dir && (tbxxy.bigEnd(1) == domain_xy.bigEnd(1)) );
+         yh_u_dir = ( yh_u_dir && (tbxxy.smallEnd(1) <= domain_xy.bigEnd(1)) && (tbxxy.bigEnd(1) >= domain_xy.bigEnd(1)) );
 
     bool yl_w_dir = ( (bc_ptr[BCVars::zvel_bc].lo(1) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::zvel_bc].lo(1) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::zvel_bc].lo(1) == ERFBCType::ext_dir_ingested) );
-         yl_w_dir = ( yl_w_dir && (tbxyz.smallEnd(1) == domain_yz.smallEnd(1)) );
+         yl_w_dir = ( yl_w_dir && (tbxyz.smallEnd(1) <= domain_yz.smallEnd(1)) && (tbxyz.bigEnd(1) >= domain_yz.smallEnd(1)) );
 
     bool yh_w_dir = ( (bc_ptr[BCVars::zvel_bc].hi(1) == ERFBCType::ext_dir)          ||
                       (bc_ptr[BCVars::zvel_bc].hi(1) == ERFBCType::ext_dir_upwind)   ||
                       (bc_ptr[BCVars::zvel_bc].hi(1) == ERFBCType::ext_dir_ingested) );
-         yh_w_dir = ( yh_w_dir && (tbxyz.bigEnd(1) == domain_yz.bigEnd(1)) );
+         yh_w_dir = ( yh_w_dir && (tbxyz.smallEnd(1) <= domain_yz.bigEnd(1)) && (tbxyz.bigEnd(1) >= domain_yz.bigEnd(1)) );
 
     // Dirichlet on top or bottom plane
     bool zl_u_dir = ( (bc_ptr[BCVars::xvel_bc].lo(2) == ERFBCType::ext_dir)          ||
@@ -126,188 +149,13 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
                       (bc_ptr[BCVars::yvel_bc].hi(2) == ERFBCType::ext_dir_ingested) );
          zh_v_dir = ( zh_v_dir && (tbxyz.bigEnd(2) == domain_yz.bigEnd(2)) );
 
-    //***********************************************************************************
-    // X-Dirichlet
-    //***********************************************************************************
-    if (xl_v_dir) {
-        Box planexy = tbxxy; planexy.setBig(0, planexy.smallEnd(0) );
-        tbxxy.growLo(0,-1);
-        bool need_to_test = (bc_ptr[BCVars::yvel_bc].lo(0) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
-            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
-
-            if (!need_to_test || u(dom_lo.x,j,k) >= zero) {
-                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i, j-1, k) )*dxInv[1]*mfy
-                                   + (-(Real(8.)/three) * v(i-1,j,k) + three * v(i,j,k) - (one/three) * v(i+1,j,k))*dxInv[0]*mfx);
-            } else {
-                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
-                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
-            }
-            tau21(i,j,k) = tau12(i,j,k);
-        });
-    }
-    if (xh_v_dir) {
-        Box planexy = tbxxy; planexy.setSmall(0, planexy.bigEnd(0) );
-        tbxxy.growHi(0,-1);
-        bool need_to_test = (bc_ptr[BCVars::yvel_bc].hi(0) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
-            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
-
-            if (!need_to_test || u(dom_hi.x+1,j,k) <= zero) {
-                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i, j-1, k) )*dxInv[1]*mfy
-                                   - (-(Real(8.)/three) * v(i,j,k) + three * v(i-1,j,k) - (one/three) * v(i-2,j,k))*dxInv[0]*mfx);
-            } else {
-                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
-                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
-            }
-            tau21(i,j,k) = tau12(i,j,k);
-        });
-    }
-
-    if (xl_w_dir) {
-        Box planexz = tbxxz; planexz.setBig(0, planexz.smallEnd(0) );
-        planexz.setSmall(2, planexz.smallEnd(2)+1 ); planexz.setBig(2, planexz.bigEnd(2)-1 );
-        tbxxz.growLo(0,-1);
-        bool need_to_test = (bc_ptr[BCVars::zvel_bc].lo(0) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planexz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfx = mf_ux(i,j,0);
-
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
-
-            Real du_dz = (u(i, j, k) - u(i, j, k-1))*dz_inv;
-            if (!need_to_test || u(dom_lo.x,j,k) >= zero) {
-                tau13(i,j,k) = myhalf * ( du_dz
-                                     + (-(Real(8.)/three) * w(i-1,j,k) + three * w(i,j,k) - (one/three) * w(i+1,j,k))*dxInv[0] * mfx );
-            } else {
-                tau13(i,j,k) = myhalf * ( du_dz
-                                     + (w(i, j, k) - w(i-1, j, k  ))*dxInv[0] * mfx );
-            }
-            tau31(i,j,k) = tau13(i,j,k);
-
-            if (tau13i) tau13i(i,j,k) = myhalf * du_dz;
-        });
-    }
-
-    if (xh_w_dir) {
-        Box planexz = tbxxz; planexz.setSmall(0, planexz.bigEnd(0) );
-        planexz.setSmall(2, planexz.smallEnd(2)+1 ); planexz.setBig(2, planexz.bigEnd(2)-1 );
-        tbxxz.growHi(0,-1);
-        bool need_to_test = (bc_ptr[BCVars::zvel_bc].hi(0) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planexz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfx = mf_ux(i,j,0);
-
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
-
-            Real du_dz = (u(i, j, k) - u(i, j, k-1))*dz_inv;
-            if (!need_to_test || u(dom_hi.x+1,j,k) <= zero) {
-                tau13(i,j,k) = myhalf * ( du_dz
-                                     - (-(Real(8.)/three) * w(i,j,k) + three * w(i-1,j,k) - (one/three) * w(i-2,j,k))*dxInv[0] * mfx );
-            } else {
-                tau13(i,j,k) = myhalf * ( du_dz
-                                     + (w(i, j, k) - w(i-1, j, k  ))*dxInv[0] * mfx );
-            }
-            tau31(i,j,k) = tau13(i,j,k);
-
-            if (tau13i) tau13i(i,j,k) = myhalf * du_dz;
-        });
-    }
-
-    //***********************************************************************************
-    // Y-Dirichlet
-    //***********************************************************************************
-    if (yl_u_dir) {
-        Box planexy = tbxxy; planexy.setBig(1, planexy.smallEnd(1) );
-        tbxxy.growLo(1,-1);
-        bool need_to_test = (bc_ptr[BCVars::xvel_bc].lo(1) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
-            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
-
-            if (!need_to_test || v(i,dom_lo.y,k) >= zero) {
-                tau12(i,j,k) = myhalf * ( (-(Real(8.)/three) * u(i,j-1,k) + three * u(i,j,k) - (one/three) * u(i,j+1,k))*dxInv[1]*mfy
-                                   + (v(i, j, k) - v(i-1, j, k))*dxInv[0]*mfx);
-            } else {
-                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
-                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
-            }
-            tau21(i,j,k) = tau12(i,j,k);
-        });
-    }
-    if (yh_u_dir) {
-        Box planexy = tbxxy; planexy.setSmall(1, planexy.bigEnd(1) );
-        tbxxy.growHi(1,-1);
-        bool need_to_test = (bc_ptr[BCVars::xvel_bc].hi(1) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
-            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
-
-            if (!need_to_test || v(i,dom_hi.y+1,k) <= zero) {
-                tau12(i,j,k) = myhalf * ( -(-(Real(8.)/three) * u(i,j,k) + three * u(i,j-1,k) - (one/three) * u(i,j-2,k))*dxInv[1]*mfy +
-                                     + (v(i, j, k) - v(i-1, j, k))*dxInv[0]*mfx);
-            } else {
-                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
-                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
-            }
-            tau21(i,j,k) = tau12(i,j,k);
-        });
-    }
-
-    if (yl_w_dir) {
-        Box planeyz = tbxyz; planeyz.setBig(1, planeyz.smallEnd(1) );
-        planeyz.setSmall(2, planeyz.smallEnd(2)+1 ); planeyz.setBig(2, planeyz.bigEnd(2)-1 );
-        tbxyz.growLo(1,-1);
-        bool need_to_test = (bc_ptr[BCVars::zvel_bc].lo(1) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planeyz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfy = mf_vy(i,j,0);
-
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
-
-            Real dv_dz = (v(i, j, k) - v(i, j, k-1))*dz_inv;
-            if (!need_to_test || v(i,dom_lo.y,k) >= zero) {
-                tau23(i,j,k) = myhalf * ( dv_dz
-                                     + (-(Real(8.)/three) * w(i,j-1,k) + three * w(i,j  ,k) - (one/three) * w(i,j+1,k))*dxInv[1] * mfy );
-            } else {
-                tau23(i,j,k) = myhalf * ( dv_dz
-                                     + (w(i, j, k) - w(i, j-1, k  ))*dxInv[1] * mfy );
-            }
-            tau32(i,j,k) = tau23(i,j,k);
-
-            if (tau23i) tau23i(i,j,k) = myhalf * dv_dz;
-        });
-    }
-    if (yh_w_dir) {
-        Box planeyz = tbxyz; planeyz.setSmall(1, planeyz.bigEnd(1) );
-        planeyz.setSmall(2, planeyz.smallEnd(2)+1 ); planeyz.setBig(2, planeyz.bigEnd(2)-1 );
-        tbxyz.growHi(1,-1);
-        bool need_to_test = (bc_ptr[BCVars::zvel_bc].hi(1) == ERFBCType::ext_dir_upwind) ? true : false;
-
-        ParallelFor(planeyz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            Real mfy = mf_vy(i,j,0);
-
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
-
-            Real dv_dz = (v(i, j, k) - v(i, j, k-1))*dz_inv;
-            if (!need_to_test || v(i,dom_hi.y+1,k) <= zero) {
-                tau23(i,j,k) = myhalf * ( dv_dz
-                                     - (-(Real(8.)/three) * w(i,j  ,k) + three * w(i,j-1,k) - (one/three) * w(i,j-2,k))*dxInv[1] * mfy );
-            } else {
-                tau23(i,j,k) = myhalf * ( dv_dz
-                                     + (w(i, j, k) - w(i, j-1, k  ))*dxInv[1] * mfy );
-            }
-            tau32(i,j,k) = tau23(i,j,k);
-
-            if (tau23i) tau23i(i,j,k) = myhalf * dv_dz;
-        });
-    }
+    // The lateral (x and y) Dirichlet planes are filled after the generic kernels below,
+    // from the boxes as passed in: the callers grow the boxes in x and y, so a boundary
+    // node is inside the box rather than at its edge, and the generic kernel also fills
+    // the halo node outside the domain, which the caller reads
+    const Box tbxxy0 = tbxxy;
+    const Box tbxxz0 = tbxxz;
+    const Box tbxyz0 = tbxyz;
 
     //***********************************************************************************
     // Z-Dirichlet
@@ -456,7 +304,7 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
         ParallelFor(planexz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
             Real mfx = mf_ux(i,j,0);
 
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
 
             Real du_dz = (u(i, j, k) - u(i  , j, k-1))*dz_inv;
             tau13(i,j,k) = myhalf * ( du_dz
@@ -473,7 +321,7 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
         ParallelFor(planeyz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
             Real mfy = mf_vy(i,j,0);
 
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
 
             Real dv_dz = (v(i, j, k) - v(i, j  , k-1))*dz_inv;
             tau23(i,j,k) = myhalf * ( dv_dz
@@ -494,7 +342,7 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
         ParallelFor(planexz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
             Real mfx = mf_ux(i,j,0);
 
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
 
             Real du_dz = (u(i, j, k) - u(i  , j, k-1))*dz_inv;
             tau13(i,j,k) = myhalf * ( du_dz
@@ -511,7 +359,7 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
         ParallelFor(planeyz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
             Real mfy = mf_vy(i,j,0);
 
-            Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
 
             Real dv_dz = (v(i, j, k) - v(i, j  , k-1))*dz_inv;
             tau23(i,j,k) = myhalf * ( dv_dz
@@ -530,7 +378,8 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
         Real mfx = mf_mx(i,j,0);
         Real mfy = mf_my(i,j,0);
 
-        Real dz_inv = one / dz_ptr[k];
+        const int kw = z_periodic ? ((k % nz_dz + nz_dz) % nz_dz) : k;
+        Real dz_inv = one / dz_ptr[kw];
 
         tau11(i,j,k) = (u(i+1, j, k) - u(i, j, k))*dxInv[0] * mfx;
         tau22(i,j,k) = (v(i, j+1, k) - v(i, j, k))*dxInv[1] * mfy;
@@ -550,7 +399,7 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
         Real mfx = mf_ux(i,j,0);
 
-        Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
+        Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
 
         Real du_dz = (u(i, j, k) - u(i  , j, k-1))*dz_inv;
         tau13(i,j,k) = myhalf * ( du_dz
@@ -562,7 +411,7 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
     [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
         Real mfy = mf_vy(i,j,0);
 
-        Real dz_inv = (k == 0) ? one / dz_ptr[k] : two / (dz_ptr[k] + dz_ptr[k-1]);
+        Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
 
         Real dv_dz = (v(i, j, k) - v(i, j  , k-1))*dz_inv;
         tau23(i,j,k) = myhalf * ( dv_dz
@@ -571,4 +420,181 @@ ComputeStrain_S (Box bxcc, Box tbxxy, Box tbxxz, Box tbxyz, Box domain,
 
         if (tau23i) tau23i(i,j,k) = myhalf * dv_dz;
     });
+
+    // Overwrite the lateral Dirichlet planes with the one-sided stencils: y first, then x,
+    // so that x takes the nodes where an x and a y (or z) plane meet
+    //***********************************************************************************
+    // Y-Dirichlet
+    //***********************************************************************************
+    if (yl_u_dir) {
+        Box planexy = tbxxy0; planexy.setSmall(1, domain_xy.smallEnd(1)); planexy.setBig(1, domain_xy.smallEnd(1));
+        bool need_to_test = (bc_ptr[BCVars::xvel_bc].lo(1) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
+            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
+
+            if (!need_to_test || v(i,dom_lo.y,k) >= zero) {
+                tau12(i,j,k) = myhalf * ( (-(Real(8.)/three) * u(i,j-1,k) + three * u(i,j,k) - (one/three) * u(i,j+1,k))*dxInv[1]*mfy
+                                   + (v(i, j, k) - v(i-1, j, k))*dxInv[0]*mfx);
+            } else {
+                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
+                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
+            }
+            tau21(i,j,k) = tau12(i,j,k);
+        });
+    }
+    if (yh_u_dir) {
+        Box planexy = tbxxy0; planexy.setSmall(1, domain_xy.bigEnd(1)); planexy.setBig(1, domain_xy.bigEnd(1));
+        bool need_to_test = (bc_ptr[BCVars::xvel_bc].hi(1) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
+            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
+
+            if (!need_to_test || v(i,dom_hi.y+1,k) <= zero) {
+                tau12(i,j,k) = myhalf * ( -(-(Real(8.)/three) * u(i,j,k) + three * u(i,j-1,k) - (one/three) * u(i,j-2,k))*dxInv[1]*mfy +
+                                     + (v(i, j, k) - v(i-1, j, k))*dxInv[0]*mfx);
+            } else {
+                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
+                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
+            }
+            tau21(i,j,k) = tau12(i,j,k);
+        });
+    }
+
+    if (yl_w_dir) {
+        Box planeyz = tbxyz0; planeyz.setSmall(1, domain_yz.smallEnd(1)); planeyz.setBig(1, domain_yz.smallEnd(1));
+        planeyz.setSmall(2, planeyz.smallEnd(2)+1 ); planeyz.setBig(2, planeyz.bigEnd(2)-1 );
+        bool need_to_test = (bc_ptr[BCVars::zvel_bc].lo(1) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planeyz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfy = mf_vy(i,j,0);
+
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
+
+            Real dv_dz = (v(i, j, k) - v(i, j, k-1))*dz_inv;
+            if (!need_to_test || v(i,dom_lo.y,k) >= zero) {
+                tau23(i,j,k) = myhalf * ( dv_dz
+                                     + (-(Real(8.)/three) * w(i,j-1,k) + three * w(i,j  ,k) - (one/three) * w(i,j+1,k))*dxInv[1] * mfy );
+            } else {
+                tau23(i,j,k) = myhalf * ( dv_dz
+                                     + (w(i, j, k) - w(i, j-1, k  ))*dxInv[1] * mfy );
+            }
+            tau32(i,j,k) = tau23(i,j,k);
+
+            if (tau23i) tau23i(i,j,k) = myhalf * dv_dz;
+        });
+    }
+    if (yh_w_dir) {
+        Box planeyz = tbxyz0; planeyz.setSmall(1, domain_yz.bigEnd(1)); planeyz.setBig(1, domain_yz.bigEnd(1));
+        planeyz.setSmall(2, planeyz.smallEnd(2)+1 ); planeyz.setBig(2, planeyz.bigEnd(2)-1 );
+        bool need_to_test = (bc_ptr[BCVars::zvel_bc].hi(1) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planeyz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfy = mf_vy(i,j,0);
+
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
+
+            Real dv_dz = (v(i, j, k) - v(i, j, k-1))*dz_inv;
+            if (!need_to_test || v(i,dom_hi.y+1,k) <= zero) {
+                tau23(i,j,k) = myhalf * ( dv_dz
+                                     - (-(Real(8.)/three) * w(i,j  ,k) + three * w(i,j-1,k) - (one/three) * w(i,j-2,k))*dxInv[1] * mfy );
+            } else {
+                tau23(i,j,k) = myhalf * ( dv_dz
+                                     + (w(i, j, k) - w(i, j-1, k  ))*dxInv[1] * mfy );
+            }
+            tau32(i,j,k) = tau23(i,j,k);
+
+            if (tau23i) tau23i(i,j,k) = myhalf * dv_dz;
+        });
+    }
+
+    //***********************************************************************************
+    // X-Dirichlet
+    //***********************************************************************************
+    if (xl_v_dir) {
+        Box planexy = tbxxy0; planexy.setSmall(0, domain_xy.smallEnd(0)); planexy.setBig(0, domain_xy.smallEnd(0));
+        bool need_to_test = (bc_ptr[BCVars::yvel_bc].lo(0) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
+            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
+
+            if (!need_to_test || u(dom_lo.x,j,k) >= zero) {
+                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i, j-1, k) )*dxInv[1]*mfy
+                                   + (-(Real(8.)/three) * v(i-1,j,k) + three * v(i,j,k) - (one/three) * v(i+1,j,k))*dxInv[0]*mfx);
+            } else {
+                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
+                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
+            }
+            tau21(i,j,k) = tau12(i,j,k);
+        });
+    }
+    if (xh_v_dir) {
+        Box planexy = tbxxy0; planexy.setSmall(0, domain_xy.bigEnd(0)); planexy.setBig(0, domain_xy.bigEnd(0));
+        bool need_to_test = (bc_ptr[BCVars::yvel_bc].hi(0) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planexy,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfy = myhalf * (mf_uy(i,j,0) + mf_uy(i  ,j-1,0));
+            Real mfx = myhalf * (mf_vx(i,j,0) + mf_vx(i-1,j  ,0));
+
+            if (!need_to_test || u(dom_hi.x+1,j,k) <= zero) {
+                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i, j-1, k) )*dxInv[1]*mfy
+                                   - (-(Real(8.)/three) * v(i,j,k) + three * v(i-1,j,k) - (one/three) * v(i-2,j,k))*dxInv[0]*mfx);
+            } else {
+                tau12(i,j,k) = myhalf * ( (u(i, j, k) - u(i  , j-1, k))*dxInv[1]*mfy
+                                     + (v(i, j, k) - v(i-1, j  , k))*dxInv[0]*mfx);
+            }
+            tau21(i,j,k) = tau12(i,j,k);
+        });
+    }
+
+    if (xl_w_dir) {
+        Box planexz = tbxxz0; planexz.setSmall(0, domain_xz.smallEnd(0)); planexz.setBig(0, domain_xz.smallEnd(0));
+        planexz.setSmall(2, planexz.smallEnd(2)+1 ); planexz.setBig(2, planexz.bigEnd(2)-1 );
+        bool need_to_test = (bc_ptr[BCVars::zvel_bc].lo(0) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planexz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfx = mf_ux(i,j,0);
+
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
+
+            Real du_dz = (u(i, j, k) - u(i, j, k-1))*dz_inv;
+            if (!need_to_test || u(dom_lo.x,j,k) >= zero) {
+                tau13(i,j,k) = myhalf * ( du_dz
+                                     + (-(Real(8.)/three) * w(i-1,j,k) + three * w(i,j,k) - (one/three) * w(i+1,j,k))*dxInv[0] * mfx );
+            } else {
+                tau13(i,j,k) = myhalf * ( du_dz
+                                     + (w(i, j, k) - w(i-1, j, k  ))*dxInv[0] * mfx );
+            }
+            tau31(i,j,k) = tau13(i,j,k);
+
+            if (tau13i) tau13i(i,j,k) = myhalf * du_dz;
+        });
+    }
+
+    if (xh_w_dir) {
+        Box planexz = tbxxz0; planexz.setSmall(0, domain_xz.bigEnd(0)); planexz.setBig(0, domain_xz.bigEnd(0));
+        planexz.setSmall(2, planexz.smallEnd(2)+1 ); planexz.setBig(2, planexz.bigEnd(2)-1 );
+        bool need_to_test = (bc_ptr[BCVars::zvel_bc].hi(0) == ERFBCType::ext_dir_upwind) ? true : false;
+
+        ParallelFor(planexz,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            Real mfx = mf_ux(i,j,0);
+
+            Real dz_inv = stretched_face_dz_inv(dz_ptr, nz_dz, k, z_periodic);
+
+            Real du_dz = (u(i, j, k) - u(i, j, k-1))*dz_inv;
+            if (!need_to_test || u(dom_hi.x+1,j,k) <= zero) {
+                tau13(i,j,k) = myhalf * ( du_dz
+                                     - (-(Real(8.)/three) * w(i,j,k) + three * w(i-1,j,k) - (one/three) * w(i-2,j,k))*dxInv[0] * mfx );
+            } else {
+                tau13(i,j,k) = myhalf * ( du_dz
+                                     + (w(i, j, k) - w(i-1, j, k  ))*dxInv[0] * mfx );
+            }
+            tau31(i,j,k) = tau13(i,j,k);
+
+            if (tau13i) tau13i(i,j,k) = myhalf * du_dz;
+        });
+    }
 }

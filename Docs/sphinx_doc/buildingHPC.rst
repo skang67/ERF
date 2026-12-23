@@ -42,9 +42,9 @@ ERF provides pre-configured profiles for major DOE HPC systems:
 
 * ``perlmutter_erf.profile`` - NERSC Perlmutter (NVIDIA A100)
 * ``frontier_erf.profile`` - OLCF Frontier (AMD MI250X)
-* ``aurora_erf.profile`` - ALCF Aurora (Intel GPUs); expects ``NETCDF_DIR`` for NetCDF-enabled builds (NetCDF-Fortran only if enabling Noah-MP) — see also :ref:`sec:aurora_build_run`
+* ``aurora_erf.profile`` - ALCF Aurora (Intel GPUs); uses system NetCDF modules (``NETCDF_C_ROOT``, ``NETCDF_FORTRAN_ROOT``, ``HDF5_ROOT`` set by modules) — see also :ref:`sec:aurora_build_run`
 * ``polaris_erf.profile`` - ALCF Polaris (NVIDIA A100)
-* ``kestrel_erf.profile`` - NREL Kestrel (NVIDIA H100)
+* ``kestrel_erf.profile`` - NLR Kestrel (NVIDIA H100)
 
 **Customizing for New Systems**
 
@@ -113,8 +113,8 @@ Cray auto-detection is enabled by default when a Cray environment is identified.
       * - GPU Architecture flags
         - ``$CRAY_ACCEL_TARGET`` set (e.g., ``nvidia80``)
         - Maps to correct flags (e.g., ``AMReX_CUDA_ARCH=8.0``, ``Kokkos_ARCH_AMPERE80=ON``)
-      * - CUDA+EKAT MPI paths
-        - ``ERF_ENABLE_CUDA=ON`` + EKAT physics enabled
+      * - CUDA+Kokkos MPI paths
+        - ``ERF_ENABLE_CUDA=ON`` + RRTMGP enabled
         - Executes ``CC --cray-print-opts=cflags`` and prepends to ``CMAKE_CUDA_FLAGS``
       * - GPU-Aware MPI linking
         - ``$MPICH_GPU_SUPPORT_ENABLED=1``
@@ -200,40 +200,8 @@ The test procedure is documented in :download:`notes_test.sh <figures/notes_test
      - —
      - —
      - —
-   * - ``build_erf_with_shoc.sh``
-     - `22e12035 <https://github.com/erf-model/ERF/commit/22e12035>`_
-     - `22e12035 <https://github.com/erf-model/ERF/commit/22e12035>`_
-     - `22e12035 <https://github.com/erf-model/ERF/commit/22e12035>`_
-     - Untested
-     - Untested
-     - Tested
-     - Tested
-   * - ``build_erf_with_shoc_cuda.sh``
-     - `22e12035 <https://github.com/erf-model/ERF/commit/22e12035>`_
-     - —
-     - —
-     - Untested
-     - Untested
-     - —
-     - Untested
-   * - ``build_erf_with_shoc_hip.sh``
-     - —
-     - `22e12035 <https://github.com/erf-model/ERF/commit/22e12035>`_
-     - —
-     - Untested
-     - Untested
-     - —
-     - Untested
-   * - ``build_erf_with_shoc_sycl.sh``
-     - —
-     - —
-     - `22e12035 <https://github.com/erf-model/ERF/commit/22e12035>`_
-     - Untested
-     - Untested
-     - —
-     - Untested
-   * - ``Perlmutter/build_erf_with_shoc_cuda_Perlmutter.sh``
-     - Untested
+   * - ``Perlmutter/cmake_with_RRTMGP_NOAHMP.sh``
+     - `4d7cf58 <https://github.com/erf-model/ERF/commit/4d7cf58>`_
      - Untested
      - Untested
      - Untested
@@ -259,18 +227,7 @@ The test procedure is documented in :download:`notes_test.sh <figures/notes_test
 * ``cmake_with_kokkos_many_noradiation_hip.sh`` - AMD GPUs (HIP) without radiation
 * ``cmake_with_kokkos_many_hip.sh`` - AMD GPUs (HIP) full build
 * ``cmake_with_kokkos_many_sycl.sh`` - Intel GPUs with SYCL
-* ``build_erf_with_shoc.sh`` - Automated SHOC workflow (CPU)
-* ``build_erf_with_shoc_{cuda,hip,sycl}.sh`` - Automated SHOC workflow with GPU backend
-* ``Perlmutter/build_erf_with_shoc_cuda_Perlmutter.sh`` - SHOC with CUDA on Perlmutter
-
-.. note::
-   The GPU SHOC scripts can be auto-generated. Set ``BACKEND=CUDA`` (or ``HIP``/``SYCL``), then:
-
-   .. code-block:: bash
-
-      sed "/ERF_ENABLE_MPI/a\      -DERF_ENABLE_${BACKEND}:BOOL=ON \\\\" Build/cmake_with_shoc.sh > Build/cmake_with_shoc_${BACKEND,,}.sh
-      sed "s/cmake_with_shoc.sh/cmake_with_shoc_${BACKEND,,}.sh/" Build/build_erf_with_shoc.sh > Build/build_erf_with_shoc_${BACKEND,,}.sh
-      chmod +x Build/cmake_with_shoc_${BACKEND,,}.sh Build/build_erf_with_shoc_${BACKEND,,}.sh
+* ``Perlmutter/cmake_with_RRTMGP_NOAHMP.sh`` - radiation (RRTMGP) with land-surface model (NOAHMP) with CUDA on Perlmutter
 
 .. dropdown:: Build Script Examples
    :icon: code
@@ -295,20 +252,6 @@ The test procedure is documented in :download:`notes_test.sh <figures/notes_test
    .. literalinclude:: ../../Build/cmake_with_kokkos_many_sycl.sh
       :language: bash
 
-   **SHOC (CPU):**
-
-   .. literalinclude:: ../../Build/cmake_with_shoc.sh
-      :language: bash
-
-   Requires E3SM submodules: ``source Build/GNU_Ekat/eamxx_clone.sh``
-
-   **Automated SHOC Workflow:**
-
-   .. literalinclude:: ../../Build/build_erf_with_shoc.sh
-      :language: bash
-
-   Usage: ``source Build/build_erf_with_shoc.sh``
-
 For detailed CMake options and dependencies, see :ref:`sec:build:systems`.
 
 .. dropdown:: GNU Make vs CMake on HPC
@@ -323,7 +266,7 @@ For detailed CMake options and dependencies, see :ref:`sec:build:systems`.
       * - Build System
         - Strengths & Best Use Cases
       * - CMake
-        - **Strengths:** Automates complex dependency graphs (ERF → EKAT → Kokkos). Cray Detection System handles configurations. Generates ``find_package``-compatible configuration (``ERFConfig.cmake``). **Best For:** Most users on supported HPC systems (Perlmutter, Frontier, Polaris, Aurora). Developers building applications that depend on ERF.
+        - **Strengths:** Automates complex dependency graphs (ERF → RRTMGP → Kokkos). Cray Detection System handles configurations. Generates ``find_package``-compatible configuration (``ERFConfig.cmake``). **Best For:** Most users on supported HPC systems (Perlmutter, Frontier, Polaris, Aurora). Developers building applications that depend on ERF.
       * - GNU Make
         - **Strengths:** Uses existing AMReX infrastructure. Utility targets (e.g., ``print-xxx``) for debugging. Direct control over every build variable. **Best For:** Advanced users, performance tuning experts, systems not yet supported by CMake auto-detection.
 

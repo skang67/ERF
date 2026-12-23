@@ -1,6 +1,9 @@
 #ifndef Initialization_1D_H
 #define Initialization_1D_H
+
+#include <AMReX_BLassert.H>
 #include <AMReX_REAL.H>
+#include "ERF_Constants.H"
 
 /**
  * Interpolates 1D array beta at the location alpha_interp in the array alpha
@@ -12,7 +15,18 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 amrex::Real interpolate_1d (const amrex::Real* alpha, const amrex::Real* beta,
                             const amrex::Real alpha_interp, const int alpha_size)
 {
-    amrex::Real beta_interp = -amrex::Real(1.0e34);
+    // We put this value here so beta_interp is initialized but the logic
+    // below is such that it will always be assigned some other value.
+    amrex::Real beta_interp = bogus_large_value;
+
+    // An empty table has nothing to interpolate
+    AMREX_ASSERT(alpha_size >= 1);
+
+    // A single point gives a constant: there is no second point to interpolate or
+    //    extrapolate with
+    if (alpha_size == 1) {
+        return beta[0];
+    }
 
     // If the interpolation point already exists in the array,
     // just return it
@@ -29,7 +43,7 @@ amrex::Real interpolate_1d (const amrex::Real* alpha, const amrex::Real* beta,
     amrex::Real alpha_max = alpha[alpha_size-1];
     if (alpha_interp >= alpha_min && alpha_interp <= alpha_max) //interpolate
     {
-        for (int i = 0; i < alpha_size; ++i)
+        for (int i = 0; i < alpha_size - 1; ++i)
         {
             if (alpha_interp >= alpha[i] && alpha_interp <= alpha[i + 1])
             {

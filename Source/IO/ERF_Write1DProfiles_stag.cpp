@@ -1,7 +1,12 @@
+/**
+ * \file ERF_Write1DProfiles_stag.cpp
+ */
 #include <iomanip>
+#include "ERF_Constants.H"
 
 #include "ERF.H"
 #include "ERF_EOS.H"
+#include "ERF_MoistUtils.H"
 
 using namespace amrex;
 
@@ -22,9 +27,14 @@ using namespace amrex;
  * @param time Current time
  */
 void
-ERF::write_1D_profiles_stag (Real time)
+ERF::write_1D_profiles_stag (double time)
 {
-    BL_PROFILE("ERF::write_1D_profiles()");
+    BL_PROFILE("ERF::write_1D_profiles_stag()");
+
+    int prof_datwidth = 14;
+    int prof_datprecision = 9;
+    int prof_timeprecision = 13; // e.g., 1-yr LES: 31,536,000 s with dt ~ 0.01 ==> min prec = 10
+
 
     if (NumDataLogs() > 1)
     {
@@ -32,7 +42,7 @@ ERF::write_1D_profiles_stag (Real time)
         Gpu::HostVector<Real> h_avg_u, h_avg_v, h_avg_w;
         Gpu::HostVector<Real> h_avg_rho, h_avg_th, h_avg_ksgs, h_avg_Kmv, h_avg_Khv;
         Gpu::HostVector<Real> h_avg_qv, h_avg_qc, h_avg_qr, h_avg_wqv, h_avg_wqc, h_avg_wqr, h_avg_qi, h_avg_qs, h_avg_qg;
-        Gpu::HostVector<Real> h_avg_wthv;
+        Gpu::HostVector<Real> h_avg_wthv, h_avg_thv;
         Gpu::HostVector<Real> h_avg_uth, h_avg_vth, h_avg_wth, h_avg_thth;
         Gpu::HostVector<Real> h_avg_uu, h_avg_uv, h_avg_uw, h_avg_vv, h_avg_vw, h_avg_ww;
         Gpu::HostVector<Real> h_avg_uiuiu, h_avg_uiuiv, h_avg_uiuiw;
@@ -40,7 +50,10 @@ ERF::write_1D_profiles_stag (Real time)
         Gpu::HostVector<Real> h_avg_tau11, h_avg_tau12, h_avg_tau13, h_avg_tau22, h_avg_tau23, h_avg_tau33;
         Gpu::HostVector<Real> h_avg_sgshfx, h_avg_sgsq1fx, h_avg_sgsq2fx, h_avg_sgsdiss; // only output tau_{theta,w} and epsilon for now
 
-        if (NumDataLogs() > 1) {
+
+        Gpu::HostVector<Real> h_avg_ttend, h_avg_qtend, h_avg_wsub, h_avg_tnudge, h_avg_qnudge, h_avg_unudge, h_avg_vnudge;
+        Gpu::HostVector<Real> h_avg_thtend, h_avg_qhtend, h_avg_tvtend, h_avg_qvtend, h_avg_qcvtend;
+        {
             derive_diag_profiles_stag(time,
                                       h_avg_u, h_avg_v, h_avg_w,
                                       h_avg_rho, h_avg_th, h_avg_ksgs,
@@ -52,14 +65,26 @@ ERF::write_1D_profiles_stag (Real time)
                                       h_avg_uth, h_avg_vth, h_avg_wth, h_avg_thth,
                                       h_avg_uiuiu, h_avg_uiuiv, h_avg_uiuiw,
                                       h_avg_p, h_avg_pu, h_avg_pv, h_avg_pw,
-                                      h_avg_wthv);
+                                      h_avg_wthv, h_avg_thv);
         }
 
-        if (NumDataLogs() > 3 && time > zero) {
+        // The stresses and SFS fluxes exist only with molecular diffusion or a turbulence
+        // closure; without them there is no stress log to write (InitData_post says so once).
+        // This is the same on every rank, so skipping the reductions below is too.
+        const bool have_stress = (Tau[0][TauType::tau11] != nullptr);
+
+        if (NumDataLogs() > 3 && time > zero && have_stress) {
             derive_stress_profiles_stag(h_avg_tau11, h_avg_tau12, h_avg_tau13,
                                         h_avg_tau22, h_avg_tau23, h_avg_tau33,
                                         h_avg_sgshfx, h_avg_sgsq1fx, h_avg_sgsq2fx,
                                         h_avg_sgsdiss);
+        }
+
+        if (NumDataLogs() > 4 && time > 0.) {
+            derive_forcing_profiles_stag(h_avg_ttend, h_avg_qtend, h_avg_wsub,
+                                         h_avg_thtend, h_avg_qhtend, h_avg_tvtend,
+                                         h_avg_qvtend, h_avg_qcvtend, h_avg_tnudge,
+                                         h_avg_qnudge, h_avg_unudge, h_avg_vnudge);
         }
 
         int unstag_size =  h_avg_w.size() - 1; // _un_staggered heights
@@ -71,9 +96,9 @@ ERF::write_1D_profiles_stag (Real time)
                 if (data_log1.good()) {
                   // Write the quantities at this time
                   for (int k = 0; k < unstag_size; k++) {
-                      Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : k * dx[2];
-                      data_log1 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                                << std::setw(datwidth) << std::setprecision(datprecision) << z << " "
+                      Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : geom[0].ProbLo(2) + k * dx[2];
+                      data_log1 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                                << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
                                 << h_avg_u[k]   << " " << h_avg_v[k]   << " " << h_avg_w[k]     << " "
                                 << h_avg_rho[k] << " " << h_avg_th[k]  << " " << h_avg_ksgs[k] << " "
                                 << h_avg_Kmv[k] << " " << h_avg_Khv[k] << " "
@@ -82,9 +107,9 @@ ERF::write_1D_profiles_stag (Real time)
                                 << std::endl;
                   } // loop over z
                   // Write top face values
-                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : unstag_size * dx[2];
-                  data_log1 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                            << std::setw(datwidth) << std::setprecision(datprecision) << z << " "
+                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : geom[0].ProbLo(2) + unstag_size * dx[2];
+                  data_log1 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                            << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
                             << 0 << " " << 0 << " " << h_avg_w[unstag_size] << " "
                             << 0 << " " << 0 << " " << 0 << " " // rho, theta, ksgs
                             << 0 << " " << 0 << " "             // Kmv, Khv
@@ -103,8 +128,8 @@ ERF::write_1D_profiles_stag (Real time)
                   Real uw_cc = h_avg_uw[1] / 2; // u*w at first cell center
                   Real vw_cc = h_avg_vw[1] / 2; // v*w at first cell center
                   Real ww_cc = h_avg_ww[1] / 2; // w*w at first cell center
-                  data_log2 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                            << std::setw(datwidth) << std::setprecision(datprecision) << 0 << " "
+                  data_log2 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                            << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << 0 << " "
                             << h_avg_uu[0]   - h_avg_u[0]*h_avg_u[0]   << " " // u'u'
                             << h_avg_uv[0]   - h_avg_u[0]*h_avg_v[0]   << " " // u'v'
                             << 0                                       << " " // u'w'
@@ -137,7 +162,7 @@ ERF::write_1D_profiles_stag (Real time)
 
                   // For internal values, interpolate scalar quantities to faces
                   for (int k = 1; k < unstag_size; k++) {
-                      Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : k * dx[2];
+                      Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : geom[0].ProbLo(2) + k * dx[2];
                       Real uface  = myhalf*(h_avg_u[k]  + h_avg_u[k-1]);
                       Real vface  = myhalf*(h_avg_v[k]  + h_avg_v[k-1]);
                       Real thface = myhalf*(h_avg_th[k] + h_avg_th[k-1]);
@@ -147,13 +172,14 @@ ERF::write_1D_profiles_stag (Real time)
                       Real qrface = myhalf*(h_avg_qr[k] + h_avg_qr[k-1]);
                       Real uuface = myhalf*(h_avg_uu[k] + h_avg_uu[k-1]);
                       Real vvface = myhalf*(h_avg_vv[k] + h_avg_vv[k-1]);
-                      Real thvface = thface * (1 + Real(0.61)*qvface - qcface - qrface);
-                      w_cc   = myhalf*(h_avg_w[k-1]  + h_avg_w[k]);
-                      uw_cc  = myhalf*(h_avg_uw[k-1] + h_avg_uw[k]);
-                      vw_cc  = myhalf*(h_avg_vw[k-1] + h_avg_vw[k]);
-                      ww_cc  = myhalf*(h_avg_ww[k-1] + h_avg_ww[k]);
-                      data_log2 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                                << std::setw(datwidth) << std::setprecision(datprecision) << z << " "
+                      Real thvface = myhalf*(h_avg_thv[k] + h_avg_thv[k-1]);
+                      // Cell k lies between faces k and k+1, as in derive_diag_profiles_stag
+                      w_cc   = myhalf*(h_avg_w[k]  + h_avg_w[k+1]);
+                      uw_cc  = myhalf*(h_avg_uw[k] + h_avg_uw[k+1]);
+                      vw_cc  = myhalf*(h_avg_vw[k] + h_avg_vw[k+1]);
+                      ww_cc  = myhalf*(h_avg_ww[k] + h_avg_ww[k+1]);
+                      data_log2 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                                << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
                                 << h_avg_uu[k]   - h_avg_u[k]*h_avg_u[k]   << " " // u'u'
                                 << h_avg_uv[k]   - h_avg_u[k]*h_avg_v[k]   << " " // u'v'
                                 << h_avg_uw[k]   -      uface*h_avg_w[k]   << " " // u'w'
@@ -204,10 +230,10 @@ ERF::write_1D_profiles_stag (Real time)
                   Real qrface = Real(1.5)*h_avg_qr[k-1] - myhalf*h_avg_qr[k-2];
                   Real uuface = Real(1.5)*h_avg_uu[k-1] - myhalf*h_avg_uu[k-2];
                   Real vvface = Real(1.5)*h_avg_vv[k-1] - myhalf*h_avg_vv[k-2];
-                  Real thvface = thface * (1 + Real(0.61)*qvface - qcface - qrface);
-                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : unstag_size * dx[2];
-                  data_log2 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                            << std::setw(datwidth) << std::setprecision(datprecision) << z << " "
+                  Real thvface = Real(1.5)*h_avg_thv[k-1] - myhalf*h_avg_thv[k-2];
+                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : geom[0].ProbLo(2) + unstag_size * dx[2];
+                  data_log2 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                            << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
                             << 0                                     << " " // u'u'
                             << 0                                     << " " // u'v'
                             << h_avg_uw[k]   -      uface*h_avg_w[k] << " " // u'w'
@@ -236,14 +262,14 @@ ERF::write_1D_profiles_stag (Real time)
                 } // if good
             } // NumDataLogs
 
-            if (NumDataLogs() > 3 && time > zero) {
+            if (NumDataLogs() > 3 && time > zero && have_stress) {
                 std::ostream& data_log3 = DataLog(3);
                 if (data_log3.good()) {
                   // Write the average stresses
                   for (int k = 0; k < unstag_size; k++) {
-                      Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : k * dx[2];
-                      data_log3 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                                << std::setw(datwidth) << std::setprecision(datprecision) << z << " "
+                      Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : geom[0].ProbLo(2) + k * dx[2];
+                      data_log3 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                                << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
                                 << h_avg_tau11[k]  << " " << h_avg_tau12[k] << " " << h_avg_tau13[k] << " "
                                 << h_avg_tau22[k]  << " " << h_avg_tau23[k] << " " << h_avg_tau33[k] << " "
                                 << h_avg_sgshfx[k] << " "
@@ -253,9 +279,9 @@ ERF::write_1D_profiles_stag (Real time)
                   } // loop over z
                   // Write top face values
                   Real NANval = zero;
-                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : unstag_size * dx[2];
-                  data_log3 << std::setw(datwidth) << std::setprecision(timeprecision) << time << " "
-                            << std::setw(datwidth) << std::setprecision(datprecision) << z << " "
+                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : geom[0].ProbLo(2) + unstag_size * dx[2];
+                  data_log3 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                            << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
                             << NANval << " " << NANval << " " << h_avg_tau13[unstag_size] << " "
                             << NANval << " " << h_avg_tau23[unstag_size] << " " << NANval << " "
                             << h_avg_sgshfx[unstag_size] << " "
@@ -264,6 +290,32 @@ ERF::write_1D_profiles_stag (Real time)
                             << std::endl;
                 } // if good
             } // if (NumDataLogs() > 3)
+
+            if (NumDataLogs() > 4 && time > 0.) {
+                std::ostream& data_log4 = DataLog(4);
+                if (data_log4.good()) {
+                    for (int k = 0; k < unstag_size; k++) {
+                        Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][k] : geom[0].ProbLo(2) + k * dx[2];
+                        data_log4 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                                  << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
+                                  << h_avg_ttend[k]  << " " << h_avg_qtend[k]   << " " << h_avg_wsub[k]   << " "
+                                  << h_avg_thtend[k] << " " << h_avg_qhtend[k]  << " " << h_avg_tvtend[k] << " "
+                                  << h_avg_qvtend[k] << " " << h_avg_qcvtend[k] << " " << h_avg_tnudge[k] << " "
+                                  << h_avg_qnudge[k] << " " << h_avg_unudge[k]  << " " << h_avg_vnudge[k]
+                                  << std::endl;
+                  } // loop over z
+                  // Write top face values
+                  Real NANval = zero;
+                  Real z = (zlevels_stag[0].size() > 1) ? zlevels_stag[0][unstag_size] : geom[0].ProbLo(2) + unstag_size * dx[2];
+                  data_log4 << std::setw(prof_datwidth) << std::setprecision(prof_timeprecision) << time << " "
+                            << std::setw(prof_datwidth) << std::setprecision(prof_datprecision) << z << " "
+                            << NANval << " " << NANval << " " << NANval << " "
+                            << NANval << " " << NANval << " " << NANval << " "
+                            << NANval << " " << NANval << " " << NANval << " "
+                            << NANval << " " << NANval << " " << NANval
+                            << std::endl;
+                }
+            }
         } // if IOProcessor
     } // if (NumDataLogs() > 1)
 }
@@ -271,12 +323,24 @@ ERF::write_1D_profiles_stag (Real time)
 /**
  * Computes the profiles for diagnostic quantities at _staggered_ heights.
  *
+ * @param time Current simulation time
  * @param h_avg_u Profile for x-velocity on Host
  * @param h_avg_v Profile for y-velocity on Host
  * @param h_avg_w Profile for z-velocity on Host
  * @param h_avg_rho Profile for density on Host
  * @param h_avg_th Profile for potential temperature on Host
  * @param h_avg_ksgs Profile for Kinetic Energy on Host
+ * @param h_avg_Kmv Profile for vertical turbulent viscosity on Host
+ * @param h_avg_Khv Profile for vertical scalar diffusivity on Host
+ * @param h_avg_qv Profile for water vapor on Host
+ * @param h_avg_qc Profile for cloud water on Host
+ * @param h_avg_qr Profile for rain water on Host
+ * @param h_avg_wqv Profile for vertical velocity * water vapor on Host
+ * @param h_avg_wqc Profile for vertical velocity * cloud water on Host
+ * @param h_avg_wqr Profile for vertical velocity * rain water on Host
+ * @param h_avg_qi Profile for cloud ice on Host
+ * @param h_avg_qs Profile for snow on Host
+ * @param h_avg_qg Profile for graupel on Host
  * @param h_avg_uu Profile for x-velocity squared on Host
  * @param h_avg_uv Profile for x-velocity * y-velocity on Host
  * @param h_avg_uw Profile for x-velocity * z-velocity on Host
@@ -284,16 +348,22 @@ ERF::write_1D_profiles_stag (Real time)
  * @param h_avg_vw Profile for y-velocity * z-velocity on Host
  * @param h_avg_ww Profile for z-velocity squared on Host
  * @param h_avg_uth Profile for x-velocity * potential temperature on Host
- * @param h_avg_uiuiu Profile for u_i*u_i*u triple product on Host
- * @param h_avg_uiuiv Profile for u_i*u_i*v triple product on Host
- * @param h_avg_uiuiw Profile for u_i*u_i*w triple product on Host
+ * @param h_avg_vth Profile for y-velocity * potential temperature on Host
+ * @param h_avg_wth Profile for z-velocity * potential temperature on Host
+ * @param h_avg_thth Profile for potential temperature squared on Host
+ * The definition also carries u_i*u_i velocity triple-product accumulators.
+ * @param h_avg_ku Profile for resolved x-momentum kinetic-energy flux on Host
+ * @param h_avg_kv Profile for resolved y-momentum kinetic-energy flux on Host
+ * @param h_avg_kw Profile for resolved z-momentum kinetic-energy flux on Host
  * @param h_avg_p Profile for pressure perturbation on Host
  * @param h_avg_pu Profile for pressure perturbation * x-velocity on Host
  * @param h_avg_pv Profile for pressure perturbation * y-velocity on Host
  * @param h_avg_pw Profile for pressure perturbation * z-velocity on Host
+ * @param h_avg_wthv Profile for vertical velocity * virtual potential temperature on Host
+ * @param h_avg_thv Profile for virtual potential temperature (GetThetav per cell, then averaged) on Host
  */
 void
-ERF::derive_diag_profiles_stag (Real /*time*/,
+ERF::derive_diag_profiles_stag (double /*time*/,
                                 Gpu::HostVector<Real>& h_avg_u   , Gpu::HostVector<Real>& h_avg_v  , Gpu::HostVector<Real>& h_avg_w,
                                 Gpu::HostVector<Real>& h_avg_rho , Gpu::HostVector<Real>& h_avg_th , Gpu::HostVector<Real>& h_avg_ksgs,
                                 Gpu::HostVector<Real>& h_avg_Kmv , Gpu::HostVector<Real>& h_avg_Khv,
@@ -307,7 +377,8 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
                                 Gpu::HostVector<Real>& h_avg_uiuiu, Gpu::HostVector<Real>& h_avg_uiuiv, Gpu::HostVector<Real>& h_avg_uiuiw,
                                 Gpu::HostVector<Real>& h_avg_p,
                                 Gpu::HostVector<Real>& h_avg_pu  , Gpu::HostVector<Real>& h_avg_pv , Gpu::HostVector<Real>& h_avg_pw,
-                                Gpu::HostVector<Real>& h_avg_wthv)
+                                Gpu::HostVector<Real>& h_avg_wthv,
+                                Gpu::HostVector<Real>& h_avg_thv)
 {
     // We assume that this is always called at level 0
     int lev = 0;
@@ -317,9 +388,9 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
     // Note: "uiui" == u_i*u_i = u*u + v*v + w*w
     // This will hold rho, theta, ksgs, Kmh, Kmv, uu, uv, vv, uth, vth,
     //       indices:   0      1     2    3    4   5   6   7    8    9
-    //                thth, uiuiu, uiuiv, p, pu, pv, qv, qc, qr, qi, qs, qg
-    //                  10     11     12 13  14  15  16  17  18  19  20  21
-    MultiFab mf_out(grids[lev], dmap[lev], 22, 0);
+    //                thth, uiuiu, uiuiv, p, pu, pv, qv, qc, qr, qi, qs, qg, thv
+    //                  10     11     12 13  14  15  16  17  18  19  20  21   22
+    MultiFab mf_out(grids[lev], dmap[lev], 23, 0);
 
     // This will hold uw, vw, ww, wth, uiuiw, pw, wqv, wqc, wqr, wthv
     //       indices:  0   1   2    3      4   5    6    7    8     9
@@ -343,6 +414,19 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
     MultiFab p_hse (base_state[lev], make_alias, BaseState::p0_comp, 1);
 
     bool use_moisture = (solverChoice.moisture_type != MoistureType::None);
+    const MultiFab* eta_src = nullptr;
+    const bool have_native_shoc_diagnostics =
+        solverChoice.turbChoice[lev].uses_native_shoc() &&
+        native_shoc_driver[lev] &&
+        native_shoc_driver[lev]->has_native_diagnostics();
+    if (l_use_kturb) {
+        if (have_native_shoc_diagnostics) {
+            eta_src = &native_shoc_driver[lev]->native_diagnostics();
+        } else
+        {
+            eta_src = eddyDiffs_lev[lev].get();
+        }
+    }
 
     for ( MFIter mfi(mf_cons,TilingIfNotGPU()); mfi.isValid(); ++mfi)
     {
@@ -356,8 +440,8 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
         const Array4<Real>& w_fc_arr =  w_fc.array(mfi);
         const Array4<Real>& cons_arr = mf_cons.array(mfi);
         const Array4<Real>&   p0_arr = p_hse.array(mfi);
-        const Array4<const Real>& eta_arr = (l_use_kturb) ? eddyDiffs_lev[lev]->const_array(mfi) :
-                                                            Array4<const Real>{};
+        const Array4<const Real>& eta_arr = (eta_src) ? eta_src->const_array(mfi) :
+                                                        Array4<const Real>{};
 
         ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
         {
@@ -385,6 +469,7 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
             fab_arr(i, j, k, 8) = u_cc_arr(i,j,k) * theta;             // u*th
             fab_arr(i, j, k, 9) = v_cc_arr(i,j,k) * theta;             // v*th
             fab_arr(i, j, k,10) = theta * theta;                       // th*th
+            fab_arr(i, j, k,22) = theta;                               // thv (overwritten below when moist)
 
             Real wcc = myhalf * (w_fc_arr(i,j,k) + w_fc_arr(i,j,k+1));
 
@@ -434,7 +519,7 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
                 fab_arr_stag(i,j,k,6) = zero;  // w*qv
                 fab_arr_stag(i,j,k,7) = zero;  // w*qc
                 fab_arr_stag(i,j,k,8) = zero;  // w*qr
-                fab_arr_stag(i,j,k,9) = zero;  // w*thv
+                fab_arr_stag(i,j,k,9) = thface * w_fc_arr(i,j,k);  // w*thv (thv = theta when dry)
             }
         });
 
@@ -442,8 +527,6 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
 
     if (use_moisture)
     {
-        int n_qstate_moist = micro->Get_Qstate_Moist_Size();
-
         for ( MFIter mfi(mf_cons,TilingIfNotGPU()); mfi.isValid(); ++mfi)
         {
             const Box& bx = mfi.tilebox();
@@ -455,12 +538,22 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
             const Array4<Real>& w_fc_arr =  w_fc.array(mfi);
             const Array4<Real>&   p0_arr = p_hse.array(mfi);
 
+            // The moisture map is the authority on which species this scheme
+            // carries; a slot the scheme allocates but never integrates must not
+            // be reported as a profile of data.
+            int rhoqv_comp = solverChoice.moisture_indices.qv;
+            int rhoqc_comp = solverChoice.moisture_indices.qc;
             int rhoqr_comp = solverChoice.moisture_indices.qr;
+            int rhoqi_comp = solverChoice.moisture_indices.qi;
+            int rhoqs_comp = solverChoice.moisture_indices.qs;
+            int rhoqg_comp = solverChoice.moisture_indices.qg;
+            AMREX_ALWAYS_ASSERT( (rhoqv_comp > -1) && (rhoqc_comp > -1) );
+            const MoistureComponentIndices moisture_indices = solverChoice.moisture_indices;
 
             ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
             {
-                Real qv = cons_arr(i,j,k,RhoQ1_comp) / cons_arr(i,j,k,Rho_comp);
-                Real qc = cons_arr(i,j,k,RhoQ2_comp) / cons_arr(i,j,k,Rho_comp);
+                Real qv = cons_arr(i,j,k,rhoqv_comp) / cons_arr(i,j,k,Rho_comp);
+                Real qc = cons_arr(i,j,k,rhoqc_comp) / cons_arr(i,j,k,Rho_comp);
                 Real qr = (rhoqr_comp > -1) ?  cons_arr(i,j,k,rhoqr_comp) / cons_arr(i,j,k,Rho_comp) :
                                                zero;
                 Real p = getPgivenRTh(cons_arr(i, j, k, RhoTheta_comp), qv);
@@ -472,27 +565,27 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
                 fab_arr(i, j, k,16) = qv;  // qv
                 fab_arr(i, j, k,17) = qc;  // qc
                 fab_arr(i, j, k,18) = qr;  // qr
-                if (n_qstate_moist > 3) { // SAM model
-                    fab_arr(i, j, k,19) = cons_arr(i,j,k,RhoQ3_comp) / cons_arr(i,j,k,Rho_comp);  // qi
-                    fab_arr(i, j, k,20) = cons_arr(i,j,k,RhoQ5_comp) / cons_arr(i,j,k,Rho_comp);  // qs
-                    fab_arr(i, j, k,21) = cons_arr(i,j,k,RhoQ6_comp) / cons_arr(i,j,k,Rho_comp);  // qg
-                } else {
-                    fab_arr(i, j, k,19) = zero;  // qi
-                    fab_arr(i, j, k,20) = zero;  // qs
-                    fab_arr(i, j, k,21) = zero;  // qg
-                }
+                fab_arr(i, j, k,19) = (rhoqi_comp > -1) ?
+                    cons_arr(i,j,k,rhoqi_comp) / cons_arr(i,j,k,Rho_comp) : zero;  // qi
+                fab_arr(i, j, k,20) = (rhoqs_comp > -1) ?
+                    cons_arr(i,j,k,rhoqs_comp) / cons_arr(i,j,k,Rho_comp) : zero;  // qs
+                fab_arr(i, j, k,21) = (rhoqg_comp > -1) ?
+                    cons_arr(i,j,k,rhoqg_comp) / cons_arr(i,j,k,Rho_comp) : zero;  // qg
+                // theta_v per cell from the shared helper (all condensate loading), so
+                // that <thv> is the mean of theta_v, not theta_v of the means
+                fab_arr(i, j, k,22) = GetThetav(i, j, k, cons_arr, moisture_indices);  // thv
             });
 
             const Box& zbx = mfi.tilebox(IntVect(0,0,1));
             ParallelFor(zbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
             {
-                Real qv0 = cons_arr(i,j,k  ,RhoQ1_comp) / cons_arr(i,j,k  ,Rho_comp);
-                Real qv1 = cons_arr(i,j,k-1,RhoQ1_comp) / cons_arr(i,j,k-1,Rho_comp);
-                Real qc0 = cons_arr(i,j,k  ,RhoQ2_comp) / cons_arr(i,j,k  ,Rho_comp);
-                Real qc1 = cons_arr(i,j,k-1,RhoQ2_comp) / cons_arr(i,j,k-1,Rho_comp);
-                Real qr0 = (rhoqr_comp > -1) ? cons_arr(i,j,k  ,RhoQ3_comp) / cons_arr(i,j,k  ,Rho_comp) :
+                Real qv0 = cons_arr(i,j,k  ,rhoqv_comp) / cons_arr(i,j,k  ,Rho_comp);
+                Real qv1 = cons_arr(i,j,k-1,rhoqv_comp) / cons_arr(i,j,k-1,Rho_comp);
+                Real qc0 = cons_arr(i,j,k  ,rhoqc_comp) / cons_arr(i,j,k  ,Rho_comp);
+                Real qc1 = cons_arr(i,j,k-1,rhoqc_comp) / cons_arr(i,j,k-1,Rho_comp);
+                Real qr0 = (rhoqr_comp > -1) ? cons_arr(i,j,k  ,rhoqr_comp) / cons_arr(i,j,k  ,Rho_comp) :
                                                zero;
-                Real qr1 = (rhoqr_comp > -1) ? cons_arr(i,j,k-1,RhoQ3_comp) / cons_arr(i,j,k-1,Rho_comp) :
+                Real qr1 = (rhoqr_comp > -1) ? cons_arr(i,j,k-1,rhoqr_comp) / cons_arr(i,j,k-1,Rho_comp) :
                                                zero;
                 Real qvface = myhalf * (qv0 + qv1);
                 Real qcface = myhalf * (qc0 + qc1);
@@ -502,11 +595,8 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
                 Real p1 = getPgivenRTh(cons_arr(i, j, k-1, RhoTheta_comp), qv1) - p0_arr(i,j,k-1);
                 Real pface = myhalf * (p0 + p1);
 
-                Real theta0 = cons_arr(i,j,k  ,RhoTheta_comp) / cons_arr(i,j,k  ,Rho_comp);
-                Real theta1 = cons_arr(i,j,k-1,RhoTheta_comp) / cons_arr(i,j,k-1,Rho_comp);
-                Real thface = myhalf*(theta0 + theta1);
-                Real ql = qcface + qrface;
-                Real thv = thface * (1 + Real(0.61)*qvface - ql);
+                Real thv = myhalf * (GetThetav(i, j, k  , cons_arr, moisture_indices)
+                                   + GetThetav(i, j, k-1, cons_arr, moisture_indices));
 
                 fab_arr_stag(i,j,k,5) = pface  * w_fc_arr(i,j,k); // p*w
                 fab_arr_stag(i,j,k,6) = qvface * w_fc_arr(i,j,k); // w*qv
@@ -544,6 +634,7 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
     h_avg_qi    = sumToLine(mf_out,19,1,domain,zdir);
     h_avg_qs    = sumToLine(mf_out,20,1,domain,zdir);
     h_avg_qg    = sumToLine(mf_out,21,1,domain,zdir);
+    h_avg_thv   = sumToLine(mf_out,22,1,domain,zdir);
 
     h_avg_uw    = sumToLine(mf_out_stag,0,1,stag_domain,zdir);
     h_avg_vw    = sumToLine(mf_out_stag,1,1,stag_domain,zdir);
@@ -584,6 +675,7 @@ ERF::derive_diag_profiles_stag (Real /*time*/,
         h_avg_qi[k]    /= area_z;
         h_avg_qs[k]    /= area_z;
         h_avg_qg[k]    /= area_z;
+        h_avg_thv[k]   /= area_z;
     }
 
     for (int k = 0; k < unstag_size+1; ++k) { // staggered heights
@@ -718,4 +810,77 @@ ERF::derive_stress_profiles_stag (Gpu::HostVector<Real>& h_avg_tau11, Gpu::HostV
     h_avg_hfx3[ht_size]  /= area_z;
     h_avg_q1fx3[ht_size] /= area_z;
     h_avg_q2fx3[ht_size] /= area_z;
+}
+
+void
+ERF::derive_forcing_profiles_stag (Gpu::HostVector<Real>& h_avg_ttend,  Gpu::HostVector<Real>& h_avg_qtend,
+                                  Gpu::HostVector<Real>& h_avg_wsub,   Gpu::HostVector<Real>& h_avg_thtend,
+                                  Gpu::HostVector<Real>& h_avg_qhtend, Gpu::HostVector<Real>& h_avg_tvtend,
+                                  Gpu::HostVector<Real>& h_avg_qvtend, Gpu::HostVector<Real>& h_avg_qcvtend,
+                                  Gpu::HostVector<Real>& h_avg_tnudge, Gpu::HostVector<Real>& h_avg_qnudge,
+                                  Gpu::HostVector<Real>& h_avg_unudge, Gpu::HostVector<Real>& h_avg_vnudge)
+{
+    // We assume that this is always called at level 0
+    int lev = 0;
+    int zdir = 2;
+    auto domain = geom[0].Domain();
+    int nz = domain.length(2);
+
+    // Sum in the horizontal plane
+    if (solverChoice.large_scale_forcing) {
+        h_avg_ttend   = sumToLine(*lsf_data[lev], 0,1,domain,zdir);
+        h_avg_qtend   = sumToLine(*lsf_data[lev], 1,1,domain,zdir);
+        h_avg_wsub    = sumToLine(*lsf_data[lev], 2,1,domain,zdir);
+
+        // horizontal and vertical tendencies:
+        h_avg_thtend   = sumToLine(*lsf_data[lev], 3,1,domain,zdir);
+        h_avg_qhtend   = sumToLine(*lsf_data[lev], 4,1,domain,zdir);
+        h_avg_tvtend   = sumToLine(*lsf_data[lev], 5,1,domain,zdir);
+        h_avg_qvtend   = sumToLine(*lsf_data[lev], 6,1,domain,zdir);
+        h_avg_qcvtend  = sumToLine(*lsf_data[lev], 7,1,domain,zdir);
+    } else {
+        h_avg_ttend = Gpu::HostVector<Real>(nz, zero);
+        h_avg_qtend = Gpu::HostVector<Real>(nz, zero);
+        h_avg_wsub  = Gpu::HostVector<Real>(nz, zero);
+        h_avg_thtend = Gpu::HostVector<Real>(nz, zero);
+        h_avg_qhtend = Gpu::HostVector<Real>(nz, zero);
+        h_avg_tvtend = Gpu::HostVector<Real>(nz, zero);
+        h_avg_qvtend = Gpu::HostVector<Real>(nz, zero);
+        h_avg_qcvtend = Gpu::HostVector<Real>(nz, zero);
+    }
+
+    if (solverChoice.nudging_from_input_sounding) {
+        h_avg_tnudge   = sumToLine(*nudge_data[lev], 0,1,domain,zdir);
+        h_avg_qnudge   = sumToLine(*nudge_data[lev], 1,1,domain,zdir);
+        h_avg_unudge   = sumToLine(*nudge_data[lev], 2,1,domain,zdir);
+        h_avg_vnudge   = sumToLine(*nudge_data[lev], 3,1,domain,zdir);
+    } else {
+        h_avg_tnudge = Gpu::HostVector<Real>(nz, zero);
+        h_avg_qnudge = Gpu::HostVector<Real>(nz, zero);
+        h_avg_unudge = Gpu::HostVector<Real>(nz, zero);
+        h_avg_vnudge = Gpu::HostVector<Real>(nz, zero);
+    }
+
+    // Divide by the total number of cells we are averaging over
+    Real area_z = static_cast<Real>(domain.length(0)*domain.length(1));
+    for (int k = 0; k < nz; ++k) {
+        if (solverChoice.large_scale_forcing) {
+            h_avg_ttend[k]     /= area_z;
+            h_avg_qtend[k]     /= area_z;
+            h_avg_wsub[k]      /= area_z;
+
+            h_avg_thtend[k]     /= area_z;
+            h_avg_qhtend[k]     /= area_z;
+            h_avg_tvtend[k]     /= area_z;
+            h_avg_qvtend[k]     /= area_z;
+            h_avg_qcvtend[k]    /= area_z;
+        }
+
+        if (solverChoice.nudging_from_input_sounding) {
+            h_avg_tnudge[k]    /= area_z;
+            h_avg_qnudge[k]    /= area_z;
+            h_avg_unudge[k]    /= area_z;
+            h_avg_vnudge[k]    /= area_z;
+        }
+    }
 }

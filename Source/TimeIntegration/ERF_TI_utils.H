@@ -1,39 +1,21 @@
 /**
- *  Define the primitive variables by dividing the conserved variables by density
+ *  Define the Exner pressure at this RK stage, and the pressure for the acoustic sub-step on a moving mesh
  */
-    auto cons_to_prim = [&](const MultiFab& cons_state, int ng)
+    auto make_pi_stage = [&](const MultiFab& cons_state)
     {
-        BL_PROFILE("cons_to_prim()");
-
-        int ncomp_prim = S_prim.nComp();
+        BL_PROFILE("make_pi_stage()");
 
 #ifdef _OPENMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
       for (MFIter mfi(cons_state,TilingIfNotGPU()); mfi.isValid(); ++mfi)
       {
-          const Box& gbx = mfi.growntilebox(ng);
-          const Array4<const Real>& cons_arr     = cons_state.array(mfi);
-          const Array4<      Real>& prim_arr     = S_prim.array(mfi);
-
-          //
-          // We may need > one ghost cells of prim in order to compute higher order advective terms
-          //
-          amrex::ParallelFor(gbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-          {
-              Real rho       = cons_arr(i,j,k,Rho_comp);
-              Real rho_theta = cons_arr(i,j,k,RhoTheta_comp);
-              prim_arr(i,j,k,PrimTheta_comp) = rho_theta / rho;
-              for (int n = 1; n < ncomp_prim; ++n) {
-                  prim_arr(i,j,k,PrimTheta_comp + n) = cons_arr(i,j,k,RhoTheta_comp + n) / rho;
-              }
-          });
-
           //
           // We only use one ghost cell of pi_stage so we only fill one here
           //
           const Box& gbx1 = mfi.growntilebox(1);
 
+          const Array4<const Real>& cons_arr = cons_state.const_array(mfi);
           const Array4<      Real>& pi_stage_arr = pi_stage.array(mfi);
           const Real rdOcp = solverChoice.rdOcp;
           const bool l_use_moisture  = (solverChoice.moisture_type != MoistureType::None);
@@ -43,35 +25,26 @@
               auto qv_for_p = (l_use_moisture) ? cons_arr(i,j,k,RhoQ1_comp)/cons_arr(i,j,k,Rho_comp) : zero;
               pi_stage_arr(i,j,k) = getExnergivenRTh(cons_arr(i,j,k,RhoTheta_comp), rdOcp, qv_for_p);
           });
+
+          // The complete pressure of the stage state, from the function that make_gradp_pert uses for the
+          // slow tendency.  The stage state does not change during the sub-steps, so erf_substep_MT takes
+          // it from here
+          if (l_need_p_stage) {
+              const Array4<Real>& p_stage_arr = p_stage.array(mfi);
+              amrex::ParallelFor(gbx1, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+              {
+                  auto qv_for_p = (l_use_moisture) ? cons_arr(i,j,k,RhoQ1_comp)/cons_arr(i,j,k,Rho_comp) : zero;
+                  p_stage_arr(i,j,k) = getPgivenRTh(cons_arr(i,j,k,RhoTheta_comp), qv_for_p);
+              });
+          }
       } // mfi
-    };
-
-/**
- *  Define the total water content in each cell
- */
-    auto make_qt = [&](const MultiFab& cons_state, MultiFab& qt)
-    {
-        BL_PROFILE("make_qt()");
-
-        int n_qstate_moist = micro->Get_Qstate_Moist_Size();
-
-        // All moisture models are guaranteed to have RhoQ1_comp
-        MultiFab::Copy(qt, cons_state, RhoQ1_comp, 0, 1, qt.nGrowVect());
-
-        // Sum up each component
-        for (int n(1); n<n_qstate_moist; ++n) {
-            MultiFab::Add(qt, cons_state, RhoQ1_comp+n, 0, 1, qt.nGrowVect());
-        }
-
-        // Divide out the dry density
-        MultiFab::Divide(qt, cons_state, Rho_comp, 0, 1, qt.nGrowVect());
     };
 
 /**
  *  This routine is called after the scalars are updated for each RK stage
  */
     auto apply_bcs = [&](Vector<MultiFab>& S_data,
-                         const Real time_for_fp, int ng_cons, int ng_vel,
+                         const double time_for_fp, int ng_cons, int ng_vel,
                          bool fast_only, bool vel_and_mom_synced)
     {
         BL_PROFILE("apply_bcs()");
@@ -161,7 +134,10 @@
                               ng_cons_to_use, ng_vel, cons_only, scomp_cons, ncomp_cons);
     };
 
-    auto update_terrain_stage = [&](int lev, Real old_step_time, Real old_stage_time, Real new_stage_time, Real slow_dt)
+    auto update_terrain_stage = [&,one_d=one](int lev, const double old_step_time,
+                                             const double old_stage_time,
+                                             const double new_stage_time,
+                                             const double slow_dt)
     {
             // Note that the "old" and "new" metric terms correspond to
             // t^n and the RK stage (either t^*, t^** or t^{n+1} that this source
@@ -173,9 +149,10 @@
             if (verbose) Print() << "Re-making old geometry at old time   : " << old_step_time << std::endl;
 
             //
-            // Make a temporary MF to fill the terrain
+            // Make a temporary MF to fill the terrain -- on this level's domain: one made from
+            // the level 0 domain would cover only part of a fine level
             //
-            Box terrain_bx(surroundingNodes(Geom(0).Domain())); terrain_bx.grow(z_phys_nd[lev]->nGrow());
+            Box terrain_bx(surroundingNodes(fine_geom.Domain())); terrain_bx.grow(z_phys_nd[lev]->nGrow());
             FArrayBox terrain_fab_old(makeSlab(terrain_bx,2,0),1);
             FArrayBox terrain_fab_src(makeSlab(terrain_bx,2,0),1);
             FArrayBox terrain_fab_new(makeSlab(terrain_bx,2,0),1);
@@ -193,23 +170,26 @@
                 (*z_phys_nd_new[lev])[mfi].template copy<RunOn::Device>(terrain_fab_new,isect,0,isect,0,1);
             }
 
-            make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd[lev], zlevels_stag[lev], phys_bc_type);
+            make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd[lev], zlevels_stag[lev], phys_bc_type,
+                                       FineTerrain::None, nullptr, /*moving_mesh=*/true);
             make_J             (fine_geom, *z_phys_nd[lev], *detJ_cc[lev]);
             make_areas         (fine_geom, *z_phys_nd[lev], *ax[lev], *ay[lev], *az[lev]);
 
             if (verbose) Print() << "Making src geometry at old_stage_time:  "
                                  << std::setprecision(timeprecision) << old_stage_time << std::endl;
-            make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd_src[lev], zlevels_stag[lev], phys_bc_type);
+            make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd_src[lev], zlevels_stag[lev], phys_bc_type,
+                                       FineTerrain::None, nullptr, /*moving_mesh=*/true);
             make_J             (fine_geom, *z_phys_nd_src[lev], *detJ_cc_src[lev]);
             make_areas         (fine_geom, *z_phys_nd_src[lev], *ax_src[lev], *ay_src[lev], *az_src[lev]);
             make_zcc           (fine_geom, *z_phys_nd_src[lev], *z_phys_cc_src[lev]);
 
             if (verbose) Print() << "Making new geometry at new_stage_time: "
                                  << std::setprecision(timeprecision) << new_stage_time << std::endl;
-            make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd_new[lev], zlevels_stag[lev], phys_bc_type);
+            make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd_new[lev], zlevels_stag[lev], phys_bc_type,
+                                       FineTerrain::None, nullptr, /*moving_mesh=*/true);
             make_J             (fine_geom, *z_phys_nd_new[lev], *detJ_cc_new[lev]);
 
-            Real inv_dt  = one/slow_dt;
+            Real inv_dt  = one_d/static_cast<Real>(slow_dt);
 
 #ifdef _OPENMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
@@ -235,11 +215,11 @@
             } // mfi
     };
 
-    auto update_terrain_substep = [&](int lev, Real old_substep_time, Real new_substep_time, Real dtau,
+    auto update_terrain_substep = [&,one_d=one](int lev, const double old_substep_time, const double new_substep_time, const double dtau,
                                       Vector<MultiFab>& S_data, std::unique_ptr<MultiFab>& z_t_pert)
     {
         // Make "old" fast geom -- store in z_phys_nd for convenience
-        Box terrain_bx(surroundingNodes(Geom(0).Domain())); terrain_bx.grow(z_phys_nd[lev]->nGrow());
+        Box terrain_bx(surroundingNodes(fine_geom.Domain())); terrain_bx.grow(z_phys_nd[lev]->nGrow());
 
         if (verbose) Print() << "Making geometry at start of substep time: "
                              << std::setprecision(timeprecision) << old_substep_time << std::endl;
@@ -260,13 +240,15 @@
             (*z_phys_nd_new[lev])[mfi].template copy<RunOn::Device>(terrain_fab_new,isect,0,isect,0,1);
         }
 
-        make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd[lev], zlevels_stag[lev], phys_bc_type);
+        make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd[lev], zlevels_stag[lev], phys_bc_type,
+                                       FineTerrain::None, nullptr, /*moving_mesh=*/true);
         make_J             (fine_geom,*z_phys_nd[lev], *detJ_cc[lev]);
 
-        make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd_new[lev], zlevels_stag[lev], phys_bc_type);
+        make_terrain_fitted_coords(lev,fine_geom,*z_phys_nd_new[lev], zlevels_stag[lev], phys_bc_type,
+                                       FineTerrain::None, nullptr, /*moving_mesh=*/true);
         make_J             (fine_geom,*z_phys_nd_new[lev], *detJ_cc_new[lev]);
 
-        Real inv_dt   = one/dtau;
+        Real inv_dt   = one_d/static_cast<Real>(dtau);
 
         z_t_pert = std::make_unique<MultiFab>(S_data[IntVars::zmom].boxArray(), S_data[IntVars::zmom].DistributionMap(), 1, 1);
 

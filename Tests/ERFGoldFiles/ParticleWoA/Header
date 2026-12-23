@@ -1,5 +1,5 @@
 HyperCLaw-V1.1
-18
+17
 density
 x_velocity
 y_velocity
@@ -12,7 +12,6 @@ pert_pres
 pert_dens
 dpdx
 dpdy
-pres_hse_x
 pres_hse_y
 z_phys
 detJ

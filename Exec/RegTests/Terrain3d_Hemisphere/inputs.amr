@@ -17,10 +17,6 @@ geometry.is_periodic = 0 1 0
 
 xlo.type = "Outflow"
 xhi.type = "Outflow"
-xlo.velocity = 1. 0. 0.
-xlo.density  = 1.16
-xlo.theta    = 300.
-xlo.scalar   = 0.
     
 zlo.type = "SlipWall"
 zhi.type = "Outflow"
@@ -44,7 +40,7 @@ erf.sponge_z_velocity = 0.0
 
 
 # TIME STEP CONTROL
-erf.substepping_type    = 1
+erf.timestepping_type = RK3_NoSubstepping
 #erf.fixed_dt           = 1E-5
 
 erf.cfl = 0.3
@@ -62,8 +58,8 @@ erf.box1.max_level = 1
 erf.box1.in_box_lo =   3.   3.
 erf.box1.in_box_hi =   7.   7.
 erf.coupling_type  = "OneWay"
-erf.cf_width = 0 #5
-erf.cf_set_width = 0 #1
+erf.cf_width = 0
+erf.cf_set_width = 0
 
 # CHECKPOINT FILES
 erf.check_file      = chk     # root name of checkpoint file

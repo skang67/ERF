@@ -19,10 +19,13 @@
 #include <AMReX_MultiFabUtil.H>
 
 #include "ERF_Constants.H"
-#include "ERF_MicrophysicsUtils.H"
+#include "ERF_MicrophysicsConstants.H"
+#include "ERF_SaturationUtils.H"
 #include "ERF_IndexDefines.H"
 #include "ERF_DataStruct.H"
 #include "ERF_NullMoist.H"
+#include "ERF_SAMUtils.H"
+#include "ERF_SurfacePrecipitation.H"
 
 namespace MicVar {
    enum {
@@ -45,7 +48,8 @@ namespace MicVar {
       // derived vars
       rain_accum,
       snow_accum,
-      graup_accum,
+      graupel_accum,
+      precip_accum,  // everything that reached the ground, mm of liquid water
       NumVars
   };
 }
@@ -77,12 +81,14 @@ public:
     void
     Define (SolverChoice& sc) override
     {
+        m_moisture_type = sc.moisture_type;
         m_fac_cond = lcond / sc.c_p;
         m_fac_fus  = lfus / sc.c_p;
         m_fac_sub  = lsub / sc.c_p;
         m_axis     = sc.ave_plane;
         m_rdOcp    = sc.rdOcp;
-        m_do_cond  = (!sc.use_shoc);
+        m_do_cond  = (!sc.pbl_suppresses_microphysics_condensation(m_level));
+        set_anelastic_reference_pressure_mode(sc);
     }
 
     // init
@@ -94,16 +100,17 @@ public:
           std::unique_ptr<amrex::MultiFab>& z_phys_nd,
           std::unique_ptr<amrex::MultiFab>& detJ_cc) override;
 
-    // Import minimum dz at this level
-    void
-    Set_dzmin (const amrex::Real dz_min) override
-    {
-        m_dzmin = dz_min;
-    }
-
     // Copy state into micro vars
     void
     Copy_State_to_Micro (const amrex::MultiFab& cons_in) override;
+
+    void
+    Copy_State_to_Micro (const amrex::MultiFab& cons_in,
+                         const amrex::MultiFab* base_state);
+
+    void
+    Update_Micro_Vars (amrex::MultiFab& cons_in,
+                       const amrex::MultiFab* base_state) override;
 
     // Copy state into micro vars
     void
@@ -113,11 +120,12 @@ public:
     Update_Micro_Vars (amrex::MultiFab& cons_in) override
     {
         this->Copy_State_to_Micro(cons_in);
-        this->Compute_Coefficients();
+        this->Compute_Coefficients(m_use_anelastic_reference_pressure);
     }
 
     void
-    Update_State_Vars (amrex::MultiFab& cons_in) override
+    Update_State_Vars (amrex::MultiFab& cons_in,
+                       const amrex::MultiFab& /*z_phys_nd*/) override
     {
         this->Copy_Micro_to_State(cons_in);
     }
@@ -128,12 +136,15 @@ public:
              const SolverChoice& sc) override
     {
         dt = dt_advance;
+        m_sed.reset(dt_advance);
 
         this->Cloud(sc);
         this->IceFall(sc);
         this->Precip(sc);
         this->PrecipFall(sc);
     }
+
+    const SedimentationFlux* Sed_Flux () const override { return &m_sed; }
 
     amrex::MultiFab*
     Qmoist_Ptr (const int& varIdx) override
@@ -142,8 +153,18 @@ public:
         return mic_fab_vars[MicVarMap[varIdx]].get();
     }
 
+    const amrex::MultiFab*
+    Qmoist_Ptr (const int& varIdx) const
+    {
+        AMREX_ALWAYS_ASSERT(varIdx < m_qmoist_size);
+        return mic_fab_vars[MicVarMap[varIdx]].get();
+    }
+
     void
-    Compute_Coefficients ();
+    Compute_Coefficients (bool use_anelastic_reference_pressure = false);
+
+    SAMCoefficientRow
+    CoefficientRowAt (int k) const;
 
     int
     Qmoist_Size () override { return SAM::m_qmoist_size; }
@@ -151,124 +172,8 @@ public:
     int
     Qstate_Moist_Size () override { return SAM::n_qstate_moist_size; }
 
-    void
-    Set_RealWidth (const int real_width) override { m_real_width = real_width; }
-
-    AMREX_GPU_HOST_DEVICE
-    AMREX_FORCE_INLINE
-    static amrex::Real
-    NewtonIterSat (int& i, int& j, int& k,
-                   const int& SAM_moisture_type,
-                   const amrex::Real& fac_cond,
-                   const amrex::Real& fac_fus,
-                   const amrex::Real& fac_sub,
-                   const amrex::Real& an,
-                   const amrex::Real& bn,
-                   const amrex::Array4<amrex::Real>& tabs_array,
-                   const amrex::Array4<amrex::Real>& pres_array,
-                   const amrex::Array4<amrex::Real>& qv_array,
-                   const amrex::Array4<amrex::Real>& qc_array,
-                   const amrex::Array4<amrex::Real>& qi_array,
-                   const amrex::Array4<amrex::Real>& qn_array,
-                   const amrex::Array4<amrex::Real>& qt_array)
-    {
-        // Solution tolerance
-        amrex::Real tol = amrex::Real(1.0e-4);
-
-        // Saturation moisture fractions
-        amrex::Real omn, domn;
-        amrex::Real qsat, dqsat;
-        amrex::Real qsatw, dqsatw;
-        amrex::Real qsati, dqsati;
-
-        // Newton iteration vars
-        int  niter;
-        amrex::Real fff, dfff, dtabs;
-        amrex::Real lstar, dlstar;
-        amrex::Real lstarw, lstari;
-        amrex::Real delta_qv, delta_qc, delta_qi;
-
-        // Initial guess for temperature & pressure
-        amrex::Real tabs = tabs_array(i,j,k);
-        amrex::Real pres = pres_array(i,j,k);
-
-        niter = 0;
-        dtabs = 1;
-        //==================================================
-        // Newton iteration to qv=qsat (cloud phase only)
-        //==================================================
-        do {
-            // Latent heats and their derivatives wrt to T
-            lstarw  = fac_cond;
-            lstari  = fac_sub;
-            domn    = zero;
-
-            // Saturation moisture fractions
-            erf_qsatw(tabs, pres, qsatw);
-            erf_qsati(tabs, pres, qsati);
-            erf_dtqsatw(tabs, pres, dqsatw);
-            erf_dtqsati(tabs, pres, dqsati);
-
-            if (SAM_moisture_type == 1) {
-                // Cloud ice not permitted (condensation)
-                if(tabs >= tbgmax) {
-                    omn   = one;
-                }
-                // Cloud water not permitted (sublimation)
-                else if(tabs <= tbgmin) {
-                    omn    = zero;
-                }
-                // Mixed cloud phase (condensation & fusion)
-                else {
-                    lstari = fac_fus;
-                    omn    = an*tabs-bn;
-                    domn   = an;
-                }
-            } else if (SAM_moisture_type == 2) {
-                omn  = one;
-                domn = zero;
-            }
-
-            // Linear combination of each component
-            qsat   =  omn * qsatw  + (one-omn) * qsati;
-            dqsat  =  omn * dqsatw + (one-omn) * dqsati
-                   + domn *  qsatw -     domn  *  qsati;
-            lstar  =  omn * lstarw + (one-omn) * lstari;
-            dlstar = domn * lstarw -     domn  * lstari;
-
-            // Function for root finding:
-            // 0 = -T_new + T_old + L_eff/C_p * (qv - qsat)
-            fff   = -tabs + tabs_array(i,j,k) +  lstar*(qv_array(i,j,k) - qsat);
-
-            // Derivative of function (T_new iterated on)
-            dfff  = -one + dlstar*(qv_array(i,j,k) - qsat) - lstar*dqsat;
-
-            // Update the temperature
-            dtabs = -fff/dfff;
-            tabs += dtabs;
-
-            // Update iteration
-            niter = niter+1;
-        } while(std::abs(dtabs) > tol && niter < 20);
-
-        // Update qsat from last iteration (dq = dq/dt * dt)
-        qsat += dqsat*dtabs;
-
-        // Changes in each component
-        delta_qv = qv_array(i,j,k) - qsat;
-        delta_qc = std::max(-qc_array(i,j,k), delta_qv * omn);
-        delta_qi = std::max(-qi_array(i,j,k), delta_qv * (one-omn));
-
-        // Partition the change in non-precipitating q
-        qv_array(i,j,k)  = qsat;
-        qc_array(i,j,k) += delta_qc;
-        qi_array(i,j,k) += delta_qi;
-        qn_array(i,j,k)  = qc_array(i,j,k) + qi_array(i,j,k);
-        qt_array(i,j,k)  = qv_array(i,j,k) + qn_array(i,j,k);
-
-        // Return to temperature
-        return tabs;
-    }
+    int
+    Qstate_Moist_NumConc_Size () override { return SAM::n_qstate_moist_numconc_size; }
 
     void
     Qmoist_Restart_Vars (const SolverChoice& /*a_sc*/,
@@ -282,26 +187,171 @@ public:
         a_idx.push_back(0); a_names.push_back("RainAccum");
         a_idx.push_back(1); a_names.push_back("SnowAccum");
         a_idx.push_back(2); a_names.push_back("GraupAccum");
+        a_idx.push_back(3); a_names.push_back("PrecipAccum");
+    }
+
+    SurfacePrecipAccumulationSources
+    Get_Surface_Precip_Accumulation_Ptrs (const int&) const override
+    {
+        if (m_moisture_type == MoistureType::SAM_NoPrecip_NoIce) {
+            return {};
+        }
+
+        SurfacePrecipAccumulationSources sources;
+        // No total is offered: the land and fire couplings take the total where a
+        // scheme offers one and the rain otherwise, and SAM has always given them rain
+        sources.rain = {mic_fab_vars[MicVar::rain_accum].get(), rhor / amrex::Real(1000.0)};
+
+        if (m_moisture_type == MoistureType::SAM) {
+            sources.snow    = {mic_fab_vars[MicVar::snow_accum].get(), rhos / amrex::Real(1000.0)};
+            sources.graupel = {mic_fab_vars[MicVar::graupel_accum].get(), rhog / amrex::Real(1000.0)};
+        }
+
+        return sources;
+    }
+
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
+    static amrex::Real
+    NewtonIterSat (int& i, int& j, int& k,
+                   const int& SAM_moisture_type,
+                   const amrex::Real& fac_cond,
+                   const amrex::Real& fac_fus,
+                   const amrex::Real& /*fac_sub*/,
+                   const amrex::Real& an,
+                   const amrex::Real& bn,
+                   const amrex::Array4<amrex::Real>& tabs_array,
+                   const amrex::Array4<amrex::Real>& pres_array,
+                   const amrex::Array4<amrex::Real>& qv_array,
+                   const amrex::Array4<amrex::Real>& qc_array,
+                   const amrex::Array4<amrex::Real>& qi_array,
+                   const amrex::Array4<amrex::Real>& qn_array,
+                   const amrex::Array4<amrex::Real>& qt_array,
+                   const SatMethod sat_method = SatMethod::Flatau)
+    {
+        // Solution tolerance
+#ifdef AMREX_USE_FLOAT
+        constexpr amrex::Real tol = amrex::Real(1.e-4);
+#else
+        constexpr amrex::Real tol = amrex::Real(1.e-8);
+#endif
+        constexpr int max_iter = 20;
+
+        // Saturation moisture fractions
+        amrex::Real omn, domn;
+        amrex::Real qsatm, dqsatm;
+        amrex::Real qsatw, dqsatw;
+        amrex::Real qsati, dqsati;
+        amrex::Real qn, qif, dqif;
+
+        // Newton iteration vars
+        int niter    = 0;
+        amrex::Real F, dFdT;
+
+        //=======================================================================
+        // Mixed-phase Newton iteration to qv=qsat (cloud phase only)
+        //=======================================================================
+
+        // Initial guess for temperature & pressure
+        amrex::Real tabs = tabs_array(i,j,k);
+        amrex::Real pres = pres_array(i,j,k);
+
+        // Mixed saturation moisture fractions and their temperature derivatives
+        erf_qsatw_dtqsatw(tabs, pres, qsatw, dqsatw, sat_method);
+        erf_qsati_dtqsati(tabs, pres, qsati, dqsati, sat_method);
+        omn   = sam_cloud_liquid_fraction(SAM_moisture_type, tabs, an, bn);
+        qsatm = sam_mixed_qsat(omn, qsatw, qsati);
+
+        // Saturation derivative WRT temperature
+        domn = zero;
+        if ( (SAM_moisture_type == 1) &&
+             (tabs < tbgmax) && (tabs > tbgmin) ) {
+            domn = an;
+        }
+        dqsatm = sam_mixed_dqsat_dT(omn, domn, qsatw, qsati, dqsatw, dqsati);
+
+        // Enforce omega splitting
+        qn   = (qt_array(i,j,k) - qsatm);
+        qif  = qn * (one - omn);
+        dqif = sam_mixed_dqif_dT(omn, domn, qn, dqsatm);
+
+        // Function for root finding (conserve latent proxy):
+        // 0 = -T_new + T_old + L_v/C_p * (qv,0 - qs,m) - L_f/C_p * (qi,0 - qi,f)
+        F = sam_newton_residual(tabs, tabs_array(i,j,k),
+                                fac_cond, qv_array(i,j,k), qsatm,
+                                fac_fus , qi_array(i,j,k), qif  );
+        while (std::abs(F) > tol && niter < max_iter) {
+            // Derivative of function (T_new iterated on)
+            dFdT  = sam_newton_residual_derivative(fac_cond, fac_fus, dqsatm, dqif);
+
+            // Update the temperature
+            tabs -= F/dFdT;
+
+            // Mixed saturation moisture fractions and their temperature derivatives
+            erf_qsatw_dtqsatw(tabs, pres, qsatw, dqsatw, sat_method);
+            erf_qsati_dtqsati(tabs, pres, qsati, dqsati, sat_method);
+            omn   = sam_cloud_liquid_fraction(SAM_moisture_type, tabs, an, bn);
+            qsatm = sam_mixed_qsat(omn, qsatw, qsati);
+
+            // Saturation derivative WRT temperature
+            domn = zero;
+            if ( (SAM_moisture_type == 1) &&
+                 (tabs < tbgmax) && (tabs > tbgmin) ) {
+                domn = an;
+            }
+            dqsatm = sam_mixed_dqsat_dT(omn, domn, qsatw, qsati, dqsatw, dqsati);
+
+            // Enforce omega splitting
+            qn   = (qt_array(i,j,k) - qsatm);
+            qif  = qn * (one - omn);
+            dqif = sam_mixed_dqif_dT(omn, domn, qn, dqsatm);
+
+            // Function for root finding (conserve latent proxy):
+            // 0 = -T_new + T_old + L_v/C_p * (qv,0 - qs,m) - L_f/C_p * (qi,0 - qi,f)
+            F = sam_newton_residual(tabs, tabs_array(i,j,k),
+                                    fac_cond, qv_array(i,j,k), qsatm,
+                                    fac_fus , qi_array(i,j,k), qif  );
+
+            // Update iteration
+            ++niter;
+        }
+
+        // NOTE: the while loop already enforces the iteration limit, so the
+        //       residual alone determines whether we found a valid root; testing
+        //       niter < max_iter here would spuriously fail a solve that
+        //       converged on exactly the last allowed iteration.
+        bool valid_solution = (std::abs(F) <= tol);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(valid_solution, "SAM mixed phase saturation adjustment failed to converge.");
+
+        // Partition the change in non-precipitating q
+        qv_array(i,j,k) = qsatm;
+        qc_array(i,j,k) = qn * omn;
+        qi_array(i,j,k) = qn * (one - omn);
+        qn_array(i,j,k) = qn;
+        qt_array(i,j,k) = qv_array(i,j,k) + qn_array(i,j,k);
+
+        // Return to temperature
+        return tabs;
     }
 
 private:
-    // Number of qmoist variables (rain_accum, snow_accum, graup_accum)
-    int m_qmoist_size = 3;
+    // Number of qmoist variables (rain_accum, snow_accum, graupel_accum, precip_accum)
+    int m_qmoist_size = 4;
 
     // Number of qstate variables
     int n_qstate_moist_size = 6;
 
+    // Number of qstate variables that are number concentrations
+    int n_qstate_moist_numconc_size = 0;
+
     // CFL MAX for vertical advection
-    static constexpr amrex::Real CFL_MAX = myhalf;
+    static constexpr amrex::Real CFL_MAX = sam_sedimentation_cfl_max;
 
     // MicVar map (Qmoist indices -> MicVar enum)
     amrex::Vector<int> MicVarMap;
 
     // geometry
     amrex::Geometry m_geom;
-
-    // Nudging + set width
-    int m_real_width{0};
 
     // timestep
     amrex::Real dt;
@@ -316,11 +366,9 @@ private:
     amrex::Real m_fac_cond;
     amrex::Real m_fac_fus;
     amrex::Real m_fac_sub;
-    amrex::Real m_rdOcp;
+    amrex::Real m_rdOcp{RdoCp};
     bool m_do_cond;
-
-    // Minimum dz at this level
-    amrex::Real m_dzmin;
+    MoistureType m_moisture_type = MoistureType::None;
 
     // Pointer to terrain data
     amrex::MultiFab* m_z_phys_nd;
@@ -328,6 +376,10 @@ private:
 
     // independent variables
     amrex::Array<FabPtr, MicVar::NumVars> mic_fab_vars;
+
+    // Sedimentation face fluxes of the most recent Advance: rain, snow and graupel
+    // (PrecipFall, rhoQ4-6) and cloud ice (IceFall, rhoQ3)
+    SedimentationFlux m_sed;
 
     // microphysics parameters/coefficients
     amrex::TableData<amrex::Real, 1> accrrc;

@@ -20,7 +20,7 @@ zlo.type = "NoSlipWall"
 zhi.type = "NoSlipWall"
 
 # TIME STEP CONTROL
-erf.substepping_type   = None
+erf.timestepping_type = RK3_NoSubstepping
 erf.cfl                = 0.5     # cfl number for hyperbolic system
 
 # DIAGNOSTICS & VERBOSITY
@@ -42,8 +42,6 @@ erf.plot_vars_1     = density x_velocity y_velocity z_velocity
 
 # SOLVER CHOICE
 erf.use_gravity            = false
-
-erf.init_type = Uniform
 
 erf.les_type = "None"
 

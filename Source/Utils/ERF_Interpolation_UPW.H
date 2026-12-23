@@ -8,6 +8,8 @@
  */
 struct CENTERED2
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     CENTERED2 (const amrex::Array4<const amrex::Real>& phi,
                const amrex::Real /*upw_frac*/)
         : m_phi(phi) {}
@@ -69,8 +71,8 @@ struct CENTERED2
     AMREX_GPU_DEVICE
     AMREX_FORCE_INLINE
     amrex::Real
-    Evaluate(const amrex::Real& s,
-             const amrex::Real& sm1) const
+    Evaluate (const amrex::Real& s,
+              const amrex::Real& sm1) const
     {
         // Averages and diffs
         amrex::Real a1 = (s   + sm1);
@@ -79,7 +81,7 @@ struct CENTERED2
         return ( g1*a1 );
     }
 
-    int GetUpwindCellNumber() const {return 1;}
+    int GetUpwindCellNumber () const {return 1;}
 
 private:
     amrex::Array4<const amrex::Real> m_phi;   // Quantity to interpolate
@@ -91,6 +93,8 @@ private:
  */
 struct UPWIND3
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     UPWIND3 (const amrex::Array4<const amrex::Real>& phi,
              const amrex::Real upw_frac)
         : m_phi(phi)
@@ -194,9 +198,11 @@ struct UPWIND3
         return ( g1*a1 - g2*a2 + upw * g2 * (d2 - three*d1) );
     }
 
-    int GetUpwindCellNumber() const {return 2;}
+    int GetUpwindCellNumber () const {return 2;}
 
-    void SetUpwinding(amrex::Real upw_frac) {m_upw_frac = upw_frac;}
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
+    void SetUpwinding (amrex::Real upw_frac) {m_upw_frac = upw_frac;}
 
 private:
     amrex::Array4<const amrex::Real> m_phi;   // Quantity to interpolate
@@ -211,6 +217,8 @@ private:
  */
 struct UPWIND3SL
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     UPWIND3SL (const amrex::Array4<const amrex::Real>& phi,
                const amrex::Real /*upw_frac*/)
         : m_phi(phi)
@@ -306,11 +314,11 @@ struct UPWIND3SL
     {
         amrex::Real rmh = (s - sm1) / ((sm1 - sm2) + eps);
         amrex::Real K   = l2 + amrex::Real(2)*l2*rmh;
-        amrex::Real phi = std::max(amrex::Real(0),std::min(amrex::Real(2)*rmh,std::min(amrex::Real(2),K)));
+        amrex::Real phi = amrex::max(amrex::Real(0), amrex::min(amrex::Real(2)*rmh, amrex::min(amrex::Real(2), K)));
         return (sm1 + myhalf * phi * (sm1 - sm2));
     }
 
-    int GetUpwindCellNumber() const {return 2;}
+    int GetUpwindCellNumber () const {return 2;}
 
 private:
     amrex::Array4<const amrex::Real> m_phi;   // Quantity to interpolate
@@ -325,6 +333,8 @@ private:
  */
 struct CENTERED4
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     CENTERED4 (const amrex::Array4<const amrex::Real>& phi,
                const amrex::Real /*upw_frac*/)
         : m_phi(phi) {}
@@ -405,7 +415,7 @@ struct CENTERED4
         return ( g1*a1 - g2*a2 );
     }
 
-    int GetUpwindCellNumber() const {return 2;}
+    int GetUpwindCellNumber () const {return 2;}
 
 private:
     amrex::Array4<const amrex::Real> m_phi;   // Quantity to interpolate
@@ -418,6 +428,8 @@ private:
  */
 struct UPWIND5
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     UPWIND5 (const amrex::Array4<const amrex::Real>& phi,
              const amrex::Real upw_frac)
         : m_phi(phi)
@@ -531,9 +543,11 @@ struct UPWIND5
         return ( g1*a1 - g2*a2 + g3*a3 - upw * g3 * (d3 - amrex::Real(5.0)*d2 + amrex::Real(10.0)*d1) );
     }
 
-    int GetUpwindCellNumber() const {return 3;}
+    int GetUpwindCellNumber () const {return 3;}
 
-    void SetUpwinding(amrex::Real upw_frac) {m_upw_frac = upw_frac;}
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
+    void SetUpwinding (amrex::Real upw_frac) {m_upw_frac = upw_frac;}
 
 private:
     amrex::Array4<const amrex::Real> m_phi;   // Quantity to interpolate
@@ -548,6 +562,8 @@ private:
  */
 struct CENTERED6
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     CENTERED6 (const amrex::Array4<const amrex::Real>& phi,
                const amrex::Real /*upw_frac*/)
         : m_phi(phi) {}
@@ -637,7 +653,7 @@ struct CENTERED6
         return ( g1*a1 - g2*a2 + g3*a3 );
     }
 
-    int GetUpwindCellNumber() const {return 3;}
+    int GetUpwindCellNumber () const {return 3;}
 
 private:
     amrex::Array4<const amrex::Real> m_phi;   // Quantity to interpolate
@@ -651,6 +667,8 @@ private:
  */
 struct UPWINDALL
 {
+    AMREX_GPU_HOST_DEVICE
+    AMREX_FORCE_INLINE
     UPWINDALL (const amrex::Array4<const amrex::Real>& phi,
                const amrex::Real upw_frac)
         : m_phi(phi)
@@ -712,6 +730,9 @@ struct UPWINDALL
         amrex::Real d3 = (sp2 - sm3);
 
         // Interpolated value
+        /**
+         * Interpolated value.
+         */
         amrex::Real iv(amrex::Real(0));
         if (adv_type == AdvType::Centered_2nd) {
             iv = myhalf * a1;

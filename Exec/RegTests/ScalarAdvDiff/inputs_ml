@@ -35,8 +35,6 @@ erf.plot_int_1      =  1        # number of timesteps between plotfiles
 erf.plot_vars_1     = density rhoadv_0 x_velocity y_velocity z_velocity pressure temp theta
 
 # SOLVER CHOICE
-erf.alpha_T = 0.0
-erf.alpha_C = 1.0
 erf.use_gravity = false
 
 erf.les_type         = "None"
@@ -65,9 +63,9 @@ erf.box1.max_level = 1
 erf.box1.in_box_lo =  0.25 0.0
 erf.box1.in_box_hi =  0.75 1.0
 
-erf.coupling_type  = "TwoWay"
-erf.coupling_type  = "Mixed"
+#erf.coupling_type  = "TwoWay"
+#erf.coupling_type  = "Mixed"
 erf.coupling_type  = "OneWay"
 
 erf.cf_width     = 3
-erf.cf_set_width = 1
+erf.cf_set_width = 0

@@ -3,6 +3,8 @@
 #include "ERF_SolveTridiag.H"
 #include "ERF_GetRhoAlpha.H"
 #include "ERF_GetRhoAlphaForFaces.H"
+#include "ERF_WallGradientCoeffs.H"
+#include "ERF_NativeScalarDiffusion.H"
 
 
 using namespace amrex;
@@ -14,11 +16,12 @@ using namespace amrex;
  * @param[in   ] bx     cell-centered box to loop over
  * @param[in   ] level  AMR level
  * @param[in   ] domain box of the whole domain
- * @param[in   ] dt     time step
+ * @param[in   ] n      conserved component index
+ * @param[in   ] dt_d   time step
  * @param[in   ] bc_neumann_vals values of derivatives if bc_type == Neumann
  * @param[inout] cell_data conserved cell-centered rho, rho theta
  * @param[in   ] cellSizeInv inverse cell size array
- * @param[inout] hfx_z heat flux in z-dir
+ * @param[in   ] scalar_zflux scalar vertical flux in z-dir
  * @param[in   ] mu_turb turbulent viscosity
  * @param[in   ] solverChoice container of parameters
  * @param[in   ] bc_ptr container with boundary conditions
@@ -30,18 +33,30 @@ ImplicitDiffForStateLU_N (const Box& bx,
                           const Box& domain,
                           const int level,
                           const int n,
-                          const Real dt,
+                          const double dt_d,
                           const GpuArray<Real, AMREX_SPACEDIM*2>& bc_neumann_vals,
                           const Array4<      Real>& cell_data,
                           const GpuArray<Real, AMREX_SPACEDIM>& cellSizeInv,
                           const Array4<const Real>& scalar_zflux,
                           const Array4<const Real>& mu_turb,
-                          const SolverChoice &solverChoice,
+                          const SolverChoice& solverChoice,
                           const BCRec* bc_ptr,
                           const bool use_SurfLayer,
-                          const Real implicit_fac)
+                          const Real implicit_fac,
+                          const Array4<const Real>& wall_face,
+                          const Array4<const Real>& wall_pin)
 {
+    // Fraction-stress immersed wall law: wall_face is zero on the bottom face of the wall cell of
+    // each column (z faces), which then carries no diffusive coupling. Empty when not in use.
+    const bool has_wall_face = static_cast<bool>(wall_face);
+    // ... and wall_pin (the TKE solve with erf.if_wall_tke_time_factor = 1) holds the wall value
+    // of the TKE where it is >= 0: that row is a Dirichlet row, like the pinned first cell of flat
+    // ground, and the row above sees it as a Dirichlet neighbor
+    const bool has_wall_pin = static_cast<bool>(wall_pin);
+
     BL_PROFILE_VAR("ImplicitDiffForState_N()",ImplicitDiffForState_N);
+
+    Real dt = static_cast<Real>(dt_d);
 
     // setup quantities for getRhoAlpha()
 #include "ERF_SetupVertDiff.H"
@@ -73,17 +88,35 @@ ImplicitDiffForStateLU_N (const Box& bx,
 
     Real dz_inv = cellSizeInv[2];
 
-    int bc_comp = qty_index;
+    // BC types are stored by BC variable, not by state component
+    const int bc_comp = ResolveNativeScalarDiffusionPolicy(qty_index, solverChoice.diffChoice).bc_comp;
     bool foextrap_on_zlo = (bc_ptr[bc_comp].lo(2) == ERFBCType::foextrap);
     bool foextrap_on_zhi = (bc_ptr[bc_comp].hi(2) == ERFBCType::foextrap);
     bool neumann_on_zlo  = (bc_ptr[bc_comp].lo(2) == ERFBCType::neumann);
     bool neumann_on_zhi  = (bc_ptr[bc_comp].hi(2) == ERFBCType::neumann);
     amrex::ignore_unused(foextrap_on_zlo, foextrap_on_zhi);
 
-    AMREX_ASSERT_WITH_MESSAGE(foextrap_on_zlo || neumann_on_zlo || use_SurfLayer,
-                              "Unexpected lower BC used with implicit vertical diffusion");
-    AMREX_ASSERT_WITH_MESSAGE(foextrap_on_zhi || neumann_on_zhi,
-                              "Unexpected upper BC used with implicit vertical diffusion");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(foextrap_on_zlo || neumann_on_zlo || use_SurfLayer,
+                                     "Unexpected lower BC for scalars used with implicit vertical diffusion");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(foextrap_on_zhi || neumann_on_zhi,
+                                     "Unexpected upper BC for scalars used with implicit vertical diffusion");
+
+    // k-eqn RANS with a Dirichlet wall value of k: the first cell is held at
+    // the value set by the surface layer, so its row reduces to x(klo) = phi(klo)
+    // and the row above sees it as a Dirichlet neighbor.
+    // NOTE: init_bcs requires zlo.type = surface_layer whenever dirichlet_k is set,
+    //       so this matches the l_dirichlet_k pin in erf_slow_rhs_post, which also
+    //       requires a surface layer. Do not relax one without the other.
+    const bool pin_klo = (qty_index == RhoKE_comp) && (klo == domain.smallEnd(2)) &&
+                         (solverChoice.turbChoice[level].rans_type == RANSType::kEqn) &&
+                         solverChoice.turbChoice[level].dirichlet_k;
+
+    // A column whose bottom or top is not the domain boundary ends at a coarse/fine boundary
+    // instead.  There the system must be closed with the value on the other side of that
+    // boundary rather than given a physical BC row at an interior height, so that the answer
+    // does not depend on where the grid happens to end in the vertical.
+    const bool at_zlo = (klo == domain.smallEnd(2));
+    const bool at_zhi = (khi == domain.bigEnd(2));
 
     Real Fact = implicit_fac * dt * dz_inv;
 
@@ -101,15 +134,30 @@ ImplicitDiffForStateLU_N (const Box& bx,
             {
                 getRhoAlpha(i, j, klo, rhoAlpha_lo, rhoAlpha_hi,
                             cell_data, mu_turb, d_alpha_eff, d_eddy_diff_idz,
-                            prim_index, prim_scal_index, l_consA, l_turb);
+                            prim_scal_index, l_consA, l_turb);
 
-                a_tmp      = 0.;
-                c_tmp      = -Fact * rhoAlpha_hi * dz_inv;
+                a_tmp      = zero;
+                if (!at_zlo) { a_tmp = -Fact * rhoAlpha_lo * dz_inv; }
+                c_tmp      = (pin_klo) ? zero : -Fact * rhoAlpha_hi * dz_inv;
+                if (has_wall_face) {
+                    a_tmp *= wall_face(i,j,klo);
+                    c_tmp *= wall_face(i,j,klo+1);
+                }
+                const bool pin_here_lo = has_wall_pin && (wall_pin(i,j,klo) >= zero);
+                if (pin_here_lo) { a_tmp = zero; c_tmp = zero; }
                 b_tmp      = cell_data(i,j,klo,Rho_comp) - a_tmp - c_tmp;
-                inv_b2_tmp = 1.;
+                inv_b2_tmp = one;
 
                 RHS_a(i,j,klo) = cell_data(i,j,klo,n); // NOTE: this is rho*phi; solution is phi
-                if (use_SurfLayer && scalar_zflux) {
+                if (pin_here_lo) {
+                    // Dirichlet row: no flux terms
+                } else if (!at_zlo) {
+                    // Coarse/fine boundary: close the system with the known value below
+                    RHS_a(i,j,klo) -= a_tmp * (cell_data(i,j,klo-1,n) / cell_data(i,j,klo-1,Rho_comp));
+                } else if (pin_klo) {
+                    // Dirichlet row: no flux terms
+                } else if (use_SurfLayer && scalar_zflux && !(has_wall_face && wall_face(i,j,klo) == zero)) {
+                    // (a wall cell at klo takes its wall flux from the source, not from the surface layer)
                     RHS_a(i,j,klo) +=  Fact * scalar_zflux(i,j,klo); // NOTE: scalar_zflux = -K*d_z(\phi)
                 } else if (neumann_on_zlo) {
                     RHS_a(i,j,klo) += -Fact * rhoAlpha_lo * bc_neumann_vals[2]; // NOTE: N_val = d_z(\phi)
@@ -124,12 +172,18 @@ ImplicitDiffForStateLU_N (const Box& bx,
             for (int k(klo+1); k < khi; k++) {
                 getRhoAlpha(i, j, k, rhoAlpha_lo, rhoAlpha_hi,
                             cell_data, mu_turb, d_alpha_eff, d_eddy_diff_idz,
-                            prim_index, prim_scal_index, l_consA, l_turb);
+                            prim_scal_index, l_consA, l_turb);
 
                 a_tmp      = -Fact * rhoAlpha_lo * dz_inv;
                 c_tmp      = -Fact * rhoAlpha_hi * dz_inv;
+                if (has_wall_face) {
+                    a_tmp *= wall_face(i,j,k);
+                    c_tmp *= wall_face(i,j,k+1);
+                }
+                const bool pin_here = has_wall_pin && (wall_pin(i,j,k) >= zero);
+                if (pin_here) { a_tmp = zero; c_tmp = zero; }
                 b_tmp      = cell_data(i,j,k,Rho_comp) - a_tmp - c_tmp;
-                inv_b2_tmp = 1. / (b_tmp - a_tmp * coeffG_a(i,j,k-1));
+                inv_b2_tmp = one / (b_tmp - a_tmp * coeffG_a(i,j,k-1));
 
                 RHS_a(i,j,k)    = cell_data(i,j,k,n); // NOTE: this is rho*phi; solution is phi
 
@@ -142,15 +196,23 @@ ImplicitDiffForStateLU_N (const Box& bx,
             {
                 getRhoAlpha(i, j, khi, rhoAlpha_lo, rhoAlpha_hi,
                             cell_data, mu_turb, d_alpha_eff, d_eddy_diff_idz,
-                            prim_index, prim_scal_index, l_consA, l_turb);
+                            prim_scal_index, l_consA, l_turb);
 
                 a_tmp      = -Fact * rhoAlpha_lo * dz_inv;
-                c_tmp      = 0.;
+                c_tmp      = zero;
+                if (!at_zhi) { c_tmp = -Fact * rhoAlpha_hi * dz_inv; }
+                if (has_wall_face) {
+                    a_tmp *= wall_face(i,j,khi);
+                    if (!at_zhi) { c_tmp *= wall_face(i,j,khi+1); }
+                }
                 b_tmp      = cell_data(i,j,khi,Rho_comp) - a_tmp - c_tmp;
-                inv_b2_tmp = 1. / (b_tmp - a_tmp * coeffG_a(i,j,khi-1));
+                inv_b2_tmp = one / (b_tmp - a_tmp * coeffG_a(i,j,khi-1));
 
                 RHS_a(i,j,khi) = cell_data(i,j,khi,n); // NOTE: this is rho*phi; solution is phi
-                if (neumann_on_zhi) {
+                if (!at_zhi) {
+                    // Coarse/fine boundary: close the system with the known value above
+                    RHS_a(i,j,khi) -= c_tmp * (cell_data(i,j,khi+1,n) / cell_data(i,j,khi+1,Rho_comp));
+                } else if (neumann_on_zhi) {
                     RHS_a(i,j,khi) -= -Fact * rhoAlpha_hi * bc_neumann_vals[5]; // NOTE: N_val = d_z(\phi)
                 }
 
@@ -182,15 +244,15 @@ ImplicitDiffForStateLU_N (const Box& bx,
  * Function for computing the implicit contribution to the vertical diffusion
  * of momentum, with a uniform grid and no terrain.
  *
- * This function (explicitly instantiated below) handles staggering in x, y, or
- * z through the template parameter, stagdir.
+ * This function (explicitly instantiated below) handles staggering in x or y
+ * through the template parameter, stagdir.
  *
  * @param[in   ] bx     cell-centered box to loop over
  * @param[in   ] level  AMR level
- * @param[in   ] domain box of the whole domain
- * @param[in   ] dt     time step
+ * @param[in   ] dt_d   time step
  * @param[in   ] cell_data conserved cell-centered rho
  * @param[inout] face_data conserved momentum
+ * @param[in   ] tau stress contribution to momentum
  * @param[in   ] tau_corr stress contribution to momentum that will be corrected by the implicit solve
  * @param[in   ] cellSizeInv inverse cell size array
  * @param[in   ] mu_turb turbulent viscosity
@@ -202,9 +264,10 @@ ImplicitDiffForStateLU_N (const Box& bx,
 template <int stagdir>
 void
 ImplicitDiffForMomLU_N (const Box& bx,
-                        const Box& /*domain*/,
+                        const Box& domain,
                         const int level,
-                        const Real dt,
+                        const double dt_d,
+                        const Array4<const int >& col_kext,
                         const Array4<const Real>& cell_data,
                         const Array4<      Real>& face_data,
                         const Array4<const Real>& tau,
@@ -214,23 +277,27 @@ ImplicitDiffForMomLU_N (const Box& bx,
                         const SolverChoice &solverChoice,
                         const BCRec* bc_ptr,
                         const bool use_SurfLayer,
-                        const Real implicit_fac)
+                        const Real implicit_fac,
+                        const Array4<const Real>& wall_face)
 {
+    // Fraction-stress immersed wall law: wall_face is zero on the bottom face of the wall cell
+    // of each face column (xz or yz edges), which then carries no diffusive coupling; the wall
+    // stress is a source term (ERF_ImmersedWallCell.H). Empty when not in use.
+    const bool has_wall_face = static_cast<bool>(wall_face);
+
     BL_PROFILE_VAR("ImplicitDiffForMom_N()",ImplicitDiffForMom_N);
+
+    Real dt = static_cast<Real>(dt_d);
 
     // setup quantities for getRhoAlphaAtFaces()
     DiffChoice dc = solverChoice.diffChoice;
     TurbChoice tc = solverChoice.turbChoice[level];
     bool l_consA  = (dc.molec_diff_type == MolecDiffType::ConstantAlpha);
     bool l_turb   = tc.use_kturb;
-    Real mu_eff = (l_consA) ? two * dc.dynamic_viscosity / dc.rho0_trans
-                            : two * dc.dynamic_viscosity;
-
-    // g(S*) coefficient
-    // stagdir==0: tau_corr = myhalf * du/dz * mu_tot
-    // stagdir==1: tau_corr = myhalf * dv/dz * mu_tot
-    // stagdir==2: tau_corr =       dw/dz * mu_tot
-    constexpr Real gfac = (stagdir == 2) ? two/three : one;
+    // The correction strains for u/v contain a factor of 1/2, so mu_eff does not carry
+    // the factor of 2 of the stresses
+    Real mu_eff = (l_consA) ? dc.dynamic_viscosity / dc.rho0_trans
+                            : dc.dynamic_viscosity;
 
     // offsets used to average to faces
     constexpr int ioff = (stagdir == 0) ? 1 : 0;
@@ -241,9 +308,14 @@ ImplicitDiffForMomLU_N (const Box& bx,
     int ihi = bx.bigEnd(0);
     int jlo = bx.smallEnd(1);
     int jhi = bx.bigEnd(1);
-    int klo = bx.smallEnd(2);
-    int khi = bx.bigEnd(2);
+    int box_klo = bx.smallEnd(2);
+    int box_khi = bx.bigEnd(2);
     amrex::ignore_unused(ilo, ihi, jlo, jhi);
+
+    // The vertical extent of the domain.  A column whose top or bottom is not the domain
+    // boundary ends at a coarse/fine boundary instead, and must not be given a physical BC row.
+    const int dom_klo = domain.smallEnd(2);
+    const int dom_khi = domain.bigEnd(2);
 
     // Temporary FABs for tridiagonal solve (allocated on column)
     //   A[k] * x[k-1] + B[k] * x[k] + C[k+1] = RHS[k]
@@ -262,16 +334,14 @@ ImplicitDiffForMomLU_N (const Box& bx,
                             bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir_prim);
     bool ext_dir_on_zhi  = (bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir ||
                             bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir_prim);
+    bool foextrap_on_zlo = (bc_ptr[bc_comp].lo(2) == ERFBCType::foextrap);
     bool foextrap_on_zhi = (bc_ptr[bc_comp].hi(2) == ERFBCType::foextrap);
-    amrex::ignore_unused(foextrap_on_zhi);
+    amrex::ignore_unused(foextrap_on_zlo,foextrap_on_zhi);
 
-    AMREX_ASSERT_WITH_MESSAGE(ext_dir_on_zlo || use_SurfLayer,
-                              "Unexpected lower BC used with implicit vertical diffusion");
+    AMREX_ASSERT_WITH_MESSAGE(foextrap_on_zlo || ext_dir_on_zlo || use_SurfLayer,
+                              "Unexpected lower BC for momentum used with implicit vertical diffusion");
     AMREX_ASSERT_WITH_MESSAGE(foextrap_on_zhi || ext_dir_on_zhi,
-                              "Unexpected upper BC used with implicit vertical diffusion");
-    if (stagdir < 2 && (ext_dir_on_zlo || ext_dir_on_zhi)) {
-        amrex::Warning("No-slip walls have not been fully tested");
-    }
+                              "Unexpected upper BC for momentum used with implicit vertical diffusion");
 
     Real Fact = implicit_fac * dt * dz_inv;
 
@@ -281,6 +351,25 @@ ImplicitDiffForMomLU_N (const Box& bx,
 #else
     for (int j(jlo); j<=jhi; ++j) {
       for (int i(ilo); i<=ihi; ++i) {
+#endif
+
+          // The face column at (i,j) is shared by the two cell columns on either side of it,
+          // and so by the box on either side of a grid seam.  Solve only over the vertical
+          // range that both of those cell columns cover: the boxes on the two sides then
+          // build the same tridiagonal system and get the same answer, so the duplicated
+          // faces along the seam stay consistent.  Faces outside that range sit on a lateral
+          // coarse/fine boundary and are set from the coarse level, so it is consistent to
+          // leave them to the explicit update.
+          const int klo = amrex::max(box_klo, col_kext(i-ioff,j-joff,0,0),
+                                              col_kext(i     ,j     ,0,0));
+          const int khi = amrex::min(box_khi, col_kext(i-ioff,j-joff,0,1),
+                                              col_kext(i     ,j     ,0,1));
+
+          // Fewer than two faces in common -- nothing to invert, leave the column explicit
+#ifdef AMREX_USE_GPU
+          if (khi <= klo) { return; }
+#else
+          if (khi <= klo) { continue; }
 #endif
           // Notes:
           //
@@ -320,34 +409,52 @@ ImplicitDiffForMomLU_N (const Box& bx,
           Real rhoface, rhoAlpha_lo, rhoAlpha_hi;
           Real a_tmp, b_tmp, c_tmp, inv_b2_tmp;
           {
-              rhoface = 0.5 * (cell_data(i,j,klo,Rho_comp) + cell_data(i-ioff,j-joff,klo,Rho_comp));
+              rhoface = myhalf * (cell_data(i,j,klo,Rho_comp) + cell_data(i-ioff,j-joff,klo,Rho_comp));
               getRhoAlphaForFaces(i, j, klo, ioff, joff, rhoAlpha_lo, rhoAlpha_hi,
                                   cell_data, mu_turb, mu_eff,
                                   l_consA, l_turb);
 
-              a_tmp = 0.;
-              c_tmp = -Fact * gfac * rhoAlpha_hi * dz_inv;
+              a_tmp = zero;
+              c_tmp = -Fact * rhoAlpha_hi * dz_inv;
+              if (has_wall_face) { c_tmp *= wall_face(i,j,klo+1); }
 
               RHS_a(i,j,klo) = face_data(i,j,klo); // NOTE: this is momenta; solution is velocity
 
-              // BCs: Dirichlet (u_i = val), slip wall (w = 0), or surface layer (w = 0)
-              if (ext_dir_on_zlo) {
-                  RHS_a(i,j,klo) += Fact * gfac * (tau_corr(i,j,klo+1) - tau_corr(i,j,klo));
-                  if (stagdir==2) {
-                      c_tmp = 0.;
-                      RHS_a(i,j,klo) = 0.;
-                  } else {
-                      a_tmp = -2.0 * Fact * rhoAlpha_lo * dz_inv;
-                      RHS_a(i,j,klo) += 2.0 * rhoAlpha_lo * face_data(i,j,klo-1) * dz_inv * dz_inv;
-                  }
+              // BCs: Dirichlet (u_i = val), slip wall (w = 0), or surface layer (w = 0) --
+              //      but only where the bottom of this column really is the domain boundary
+              if (klo != dom_klo) {
+                  // Coarse/fine (or grid) boundary: close the system with the known face value
+                  // below instead of imposing a physical BC at an interior height
+                  a_tmp = -Fact * rhoAlpha_lo * dz_inv;
+                  RHS_a(i,j,klo) += Fact * (tau_corr(i,j,klo+1) - tau_corr(i,j,klo));
+                  const Real rho_below = myhalf * ( cell_data(i     ,j     ,klo-1,Rho_comp)
+                                                  + cell_data(i-ioff,j-joff,klo-1,Rho_comp) );
+                  RHS_a(i,j,klo) -= a_tmp * (face_data(i,j,klo-1) / rho_below);
+              } else if (ext_dir_on_zlo) {
+                  RHS_a(i,j,klo) += Fact * (tau_corr(i,j,klo+1) - tau_corr(i,j,klo));
+                  // Wall stress with the one-sided gradient of ComputeStrain_N,
+                  // (c_wall u_wall + c_0 u_0 + c_1 u_1) * dz_inv: a_tmp multiplies the
+                  // wall value, and c_1 adds to the coupling with the cell above
+                  const WallGradCoeffs wc = WallGradientCoeffsUniform();
+                  a_tmp  = Fact * rhoAlpha_lo * dz_inv * wc.c_wall;
+                  c_tmp += Fact * rhoAlpha_lo * dz_inv * wc.c_1;
+                  const Real rho_wall = myhalf * ( cell_data(i     ,j     ,klo-1,Rho_comp)
+                                                 + cell_data(i-ioff,j-joff,klo-1,Rho_comp) );
+                  const Real wall_velocity = face_data(i,j,klo-1) / rho_wall;
+                  RHS_a(i,j,klo) -= a_tmp * wall_velocity;
               } else if (use_SurfLayer) {
                   // NOTE: tau = -mu*d_z(u_i) w/ SL
-                  RHS_a(i,j,klo) += Fact * gfac * (tau_corr(i,j,klo+1) - tau(i,j,klo));
+                  RHS_a(i,j,klo) += Fact * (tau_corr(i,j,klo+1) - tau(i,j,klo));
                   RHS_a(i,j,klo) += Fact * tau(i,j,klo);
+              } else {
+                  // NOTE: FOEXTRAP has zero lower flux (nothing to add to RHS)
+                  RHS_a(i,j,klo) += Fact * (tau_corr(i,j,klo+1) - tau_corr(i,j,klo));
               }
 
+              // the bottom face of a wall cell at a coarse/fine boundary carries no coupling either
+              if (has_wall_face) { a_tmp *= wall_face(i,j,klo); }
               b_tmp      = rhoface - a_tmp - c_tmp;
-              inv_b2_tmp = 1.;
+              inv_b2_tmp = one;
 
               RHS_a(i,j,klo)    /= b_tmp;         // NOTE: this is now "rho"
               coeffG_a(i,j,klo)  = c_tmp / b_tmp; // NOTE: this is now "gamma"
@@ -356,18 +463,22 @@ ImplicitDiffForMomLU_N (const Box& bx,
           // Build the coefficients and RHS for L decomp
           //===================================================
           for (int k(klo+1); k < khi; k++) {
-              rhoface = 0.5 * (cell_data(i,j,k,Rho_comp) + cell_data(i-ioff,j-joff,k,Rho_comp));
+              rhoface = myhalf * (cell_data(i,j,k,Rho_comp) + cell_data(i-ioff,j-joff,k,Rho_comp));
               getRhoAlphaForFaces(i, j, k, ioff, joff, rhoAlpha_lo, rhoAlpha_hi,
                                   cell_data, mu_turb, mu_eff,
                                   l_consA, l_turb);
 
               a_tmp      = -Fact * rhoAlpha_lo * dz_inv;
               c_tmp      = -Fact * rhoAlpha_hi * dz_inv;
+              if (has_wall_face) {
+                  a_tmp *= wall_face(i,j,k);
+                  c_tmp *= wall_face(i,j,k+1);
+              }
               b_tmp      = rhoface - a_tmp - c_tmp;
-              inv_b2_tmp = 1. / (b_tmp - a_tmp * coeffG_a(i,j,k-1));
+              inv_b2_tmp = one/ (b_tmp - a_tmp * coeffG_a(i,j,k-1));
 
               RHS_a(i,j,k)    = face_data(i,j,k); // NOTE: this is momenta; solution is velocity
-              RHS_a(i,j,k)   += Fact * gfac * (tau_corr(i,j,k+1) - tau_corr(i,j,k));
+              RHS_a(i,j,k)   += Fact * (tau_corr(i,j,k+1) - tau_corr(i,j,k));
 
               RHS_a(i,j,k)    = (RHS_a(i,j,k) - a_tmp * RHS_a(i,j,k-1)) * inv_b2_tmp; // NOTE: This is now "rho"
               coeffG_a(i,j,k) = c_tmp * inv_b2_tmp; // NOTE: this is now "gamma"
@@ -376,30 +487,42 @@ ImplicitDiffForMomLU_N (const Box& bx,
           // Top boundary coefficients and RHS for L decomp
           //===================================================
           {
-              rhoface = 0.5 * (cell_data(i,j,khi,Rho_comp) + cell_data(i-ioff,j-joff,khi,Rho_comp));
+              rhoface = myhalf * (cell_data(i,j,khi,Rho_comp) + cell_data(i-ioff,j-joff,khi,Rho_comp));
               getRhoAlphaForFaces(i, j, khi, ioff, joff, rhoAlpha_lo, rhoAlpha_hi,
                                   cell_data, mu_turb, mu_eff,
                                   l_consA, l_turb);
 
-              a_tmp = -Fact * gfac * rhoAlpha_lo * dz_inv;
-              c_tmp = 0.;
+              a_tmp = -Fact * rhoAlpha_lo * dz_inv;
+              c_tmp = zero;
+              if (has_wall_face) { a_tmp *= wall_face(i,j,khi); }
 
               RHS_a(i,j,khi)  = face_data(i,j,khi); // NOTE: this is momenta; solution is velocity
-              RHS_a(i,j,khi) += Fact * gfac * (tau_corr(i,j,khi+1) - tau_corr(i,j,khi));
+              RHS_a(i,j,khi) += Fact * (tau_corr(i,j,khi+1) - tau_corr(i,j,khi));
 
-              // BCs: Dirichlet (u_i = val), slip wall (w = 0)
-              if (ext_dir_on_zhi) {
-                  if (stagdir==2) {
-                      a_tmp = 0.;
-                      RHS_a(i,j,khi) = 0.;
-                  } else {
-                      c_tmp = -2.0 * Fact * rhoAlpha_hi * dz_inv;
-                      RHS_a(i,j,khi) += 2.0 * rhoAlpha_hi * face_data(i,j,khi+1) * dz_inv * dz_inv;
-                  }
+              // BCs: Dirichlet (u_i = val), slip wall (w = 0) --
+              //      but only where the top of this column really is the domain boundary
+              if (khi != dom_khi) {
+                  // Coarse/fine (or grid) boundary: close the system with the known face value
+                  // above instead of imposing a physical BC at an interior height
+                  c_tmp = -Fact * rhoAlpha_hi * dz_inv;
+                  const Real rho_above = myhalf * ( cell_data(i     ,j     ,khi+1,Rho_comp)
+                                                  + cell_data(i-ioff,j-joff,khi+1,Rho_comp) );
+                  RHS_a(i,j,khi) -= c_tmp * (face_data(i,j,khi+1) / rho_above);
+              } else if (ext_dir_on_zhi) {
+                  // Wall stress with the one-sided gradient of ComputeStrain_N: c_tmp
+                  // multiplies the wall value, and c_1 adds to the coupling with the
+                  // cell below
+                  const WallGradCoeffs wc = WallGradientCoeffsUniform();
+                  c_tmp  = Fact * rhoAlpha_hi * dz_inv * wc.c_wall;
+                  a_tmp += Fact * rhoAlpha_hi * dz_inv * wc.c_1;
+                  const Real rho_wall = myhalf * ( cell_data(i     ,j     ,khi+1,Rho_comp)
+                                                 + cell_data(i-ioff,j-joff,khi+1,Rho_comp) );
+                  const Real wall_velocity = face_data(i,j,khi+1) / rho_wall;
+                  RHS_a(i,j,khi) -= c_tmp * wall_velocity;
               }
 
               b_tmp      = rhoface - a_tmp - c_tmp;
-              inv_b2_tmp = 1. / (b_tmp - a_tmp * coeffG_a(i,j,khi-1));
+              inv_b2_tmp = one/ (b_tmp - a_tmp * coeffG_a(i,j,khi-1));
 
               // First solve
               soln_a(i,j,khi) = (RHS_a(i,j,khi) - a_tmp * RHS_a(i,j,khi-1)) * inv_b2_tmp;
@@ -414,7 +537,7 @@ ImplicitDiffForMomLU_N (const Box& bx,
           // Convert back to momenta
           //===================================================
           for (int k(klo); k<=khi; ++k) {
-              rhoface = 0.5 * (cell_data(i,j,k,Rho_comp) + cell_data(i-ioff,j-joff,k,Rho_comp));
+              rhoface = myhalf * (cell_data(i,j,k,Rho_comp) + cell_data(i-ioff,j-joff,k,Rho_comp));
               face_data(i,j,k) = rhoface * soln_a(i,j,k);
           }
 
@@ -431,7 +554,8 @@ ImplicitDiffForMomLU_N (const Box& bx,
         const Box&, \
         const Box&, \
         const int, \
-        const Real, \
+        const double, \
+        const Array4<const int >&, \
         const Array4<const Real>&, \
         const Array4<      Real>&, \
         const Array4<const Real>&, \
@@ -441,8 +565,63 @@ ImplicitDiffForMomLU_N (const Box& bx,
         const SolverChoice&, \
         const BCRec*, \
         const bool, \
-        const Real);
+        const Real, \
+        const Array4<const Real>&);
 INSTANTIATE_IMPLICIT_DIFF_FOR_MOM_LU(0)
 INSTANTIATE_IMPLICIT_DIFF_FOR_MOM_LU(1)
-INSTANTIATE_IMPLICIT_DIFF_FOR_MOM_LU(2)
-#undef INSTANTIATE_IMPLICIT_DIFF_FOR_MOM
+#undef INSTANTIATE_IMPLICIT_DIFF_FOR_MOM_LU
+
+/**
+ * The implicit part of the vertical diffusive flux of component n on the z faces of bx, as the
+ * matching ImplicitDiffForStateLU_N solve applied it, for refluxing: in the convention of the
+ * advective fluxes the flux registers hold (see AddScalarDiffusionRefluxFluxes_N), i.e. the
+ * vertical transfer divided by m_x m_y.
+ *
+ * cell_data must hold the solution of that solve, including the ghost values a column that
+ * ends at a coarse/fine boundary was closed with.  Faces on the domain boundary are set to zero:
+ * they are never refluxed.
+ *
+ * @param[in ] bx           cell-centered box
+ * @param[in ] domain       box of the whole domain
+ * @param[in ] level        AMR level
+ * @param[in ] n            conserved component index
+ * @param[in ] implicit_fac the vert_implicit_fac the solve used
+ * @param[in ] cell_data    conserved state after the solve
+ * @param[out] zflux        face flux of component n, in component 0
+ */
+void
+ImplicitVerticalFluxForReflux_N (const Box& bx,
+                                 const Box& domain,
+                                 const int level,
+                                 const int n,
+                                 const Real implicit_fac,
+                                 const Array4<const Real>& cell_data,
+                                 const GpuArray<Real, AMREX_SPACEDIM>& cellSizeInv,
+                                 const Array4<const Real>& mu_turb,
+                                 const SolverChoice& solverChoice,
+                                 const Array4<const Real>& mf_mx,
+                                 const Array4<const Real>& mf_my,
+                                 const Array4<      Real>& zflux)
+{
+#include "ERF_SetupVertDiff.H"
+    const int qty_index  = n;
+    const int prim_index = qty_index - 1;
+    const int prim_scal_index = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ? PrimScalar_comp : prim_index;
+    const int khi = bx.bigEnd(2);
+    const Real dz_inv = cellSizeInv[2];
+
+    ParallelFor(surroundingNodes(bx,2), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+    {
+        if (k == dom_lo.z || k == dom_hi.z+1) { zflux(i,j,k) = zero; return; }
+        // The coefficient on this face, from the cell above it (or below, at the top of bx)
+        Real rhoAlpha_lo, rhoAlpha_hi;
+        const int kc = (k <= khi) ? k : k-1;
+        getRhoAlpha(i, j, kc, rhoAlpha_lo, rhoAlpha_hi, cell_data, mu_turb, d_alpha_eff, d_eddy_diff_idz,
+                    prim_scal_index, l_consA, l_turb);
+        const Real rhoAlpha = (k <= khi) ? rhoAlpha_lo : rhoAlpha_hi;
+        const Real phi_hi = cell_data(i,j,k  ,n) / cell_data(i,j,k  ,Rho_comp);
+        const Real phi_lo = cell_data(i,j,k-1,n) / cell_data(i,j,k-1,Rho_comp);
+        const Real G = -implicit_fac * rhoAlpha * dz_inv * (phi_hi - phi_lo);
+        zflux(i,j,k) = G / (mf_mx(i,j,0) * mf_my(i,j,0));
+    });
+}

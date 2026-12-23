@@ -97,8 +97,8 @@ MODULE MODULE_MP_MORR_TWO_MOMENT
 
    IMPLICIT NONE
 
-   REAL(C_DOUBLE), PARAMETER :: PI = 3.1415926535897932384626434
-   REAL(C_DOUBLE), PARAMETER :: xxx = 0.9189385332046727417803297
+   REAL(C_DOUBLE), PARAMETER :: PI = 3.1415926535897932384626434D0
+   REAL(C_DOUBLE), PARAMETER :: xxx = 0.9189385332046727417803297D0
 
    PUBLIC  ::  MP_MORR_TWO_MOMENT
    PUBLIC  ::  POLYSVP
@@ -599,9 +599,11 @@ END SUBROUTINE SET_MORRISON_NDCNST
 
 SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
                 TH, QV, QC, QR, QI, QS, QG, NI, NS, NR, NG, &
-                RHO, PII, P, DT_IN, DZ, HT, W,          &
+                ! RHO, PII, P, DT_IN, DZ, HT, W,          &
+                RHO, PII, P, DT_IN, DZ, W,          &
                 RAINNC, RAINNCV, SR,                    &
                 SNOWNC,SNOWNCV,GRAUPELNC,GRAUPELNCV,    & ! hm added 7/13/13
+                RAINONLYNC,                             & ! ERF: rain alone
                 refl_10cm, diagflag, do_radar_ref,      & ! GT added for reflectivity calcs
                 qrcuten, qscuten, qicuten               & ! hm added
                ,F_QNDROP, qndrop                        & ! hm added, wrf-chem
@@ -688,11 +690,13 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
 
    REAL(C_DOUBLE), INTENT(IN):: dt_in
    INTEGER, INTENT(IN):: ITIMESTEP
-    REAL(C_DOUBLE), INTENT(INOUT), DIMENSION(ims:ime, jms:jme, kms:kme) :: rainnc, snownc, graupelnc
-    REAL(C_DOUBLE), INTENT(INOUT), DIMENSION(ims:ime, jms:jme) :: rainncv, sr,  snowncv, graupelncv
-!   REAL(C_DOUBLE), DIMENSION(ims:ime, jms:jme         ), INTENT(INOUT) :: RAINNC, RAINNCV, SR, SNOWNC,SNOWNCV,GRAUPELNC,GRAUPELNCV
+   REAL(C_DOUBLE), INTENT(INOUT), DIMENSION(ims:ime, jms:jme, kms:kme) :: rainnc, snownc, graupelnc
+   REAL(C_DOUBLE), INTENT(INOUT), DIMENSION(ims:ime, jms:jme) :: rainncv, sr,  snowncv, graupelncv
+   ! ERF: rain alone, without the cloud water, snow, cloud ice and graupel in rainnc
+   REAL(C_DOUBLE), INTENT(INOUT), DIMENSION(ims:ime, jms:jme, kms:kme) :: rainonlync
+!  REAL(C_DOUBLE), DIMENSION(ims:ime, jms:jme         ), INTENT(INOUT) :: RAINNC, RAINNCV, SR, SNOWNC,SNOWNCV,GRAUPELNC,GRAUPELNCV
    REAL(C_DOUBLE), DIMENSION(ims:ime, jms:kme, kms:jme), INTENT(INOUT) :: refl_10cm
-   REAL(C_DOUBLE), DIMENSION(ims:ime ,jms:jme         ), INTENT(IN   ) :: ht
+!  REAL(C_DOUBLE), DIMENSION(ims:ime ,jms:jme         ), INTENT(IN   ) :: ht
 
    LOGICAL, optional, INTENT(IN) :: wetscav_on
 
@@ -705,7 +709,7 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
                             QC_TEND1D, QI_TEND1D, QNI_TEND1D, QR_TEND1D, &
                             NI_TEND1D, NS_TEND1D, NR_TEND1D,             &
                             QC1D, QI1D, QR1D,NI1D, NS1D, NR1D, QS1D,     &
-                            T_TEND1D,QV_TEND1D, T1D, QV1D, P1D, W1D,     &
+                            T_TEND1D,QV_TEND1D, T1D, QV1D, P1D, W1D, RHO_ERF1D, &
                             EFFC1D, EFFI1D, EFFS1D, EFFR1D,DZ1D,         &
                             QG_TEND1D, NG_TEND1D, QG1D, NG1D, EFFG1D,    &
 ! ADD SEDIMENTATION TENDENCIES (UNITS OF KG/KG/S)
@@ -727,6 +731,7 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
    REAL(C_DOUBLE), DIMENSION(kts:kte) :: dBZ
 
    REAL(C_DOUBLE) PRECPRT1D, SNOWRT1D, SNOWPRT1D, GRPLPRT1D ! hm added 7/13/13
+   REAL(C_DOUBLE) RAINONLYPRT1D, SNOWONLYPRT1D ! ERF: rain alone and snow alone
 
    INTEGER I,J,K
 
@@ -757,13 +762,13 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
 
    ! Currently mixing of number concentrations also is neglected (not coupled with PBL schemes)
 
-   print *,'IMS IME ',ims,ime
-   print *,'JMS JME ',jms,jme
-   print *,'KMS KME ',kms,kme
+   ! print *,'IMS IME ',ims,ime
+   ! print *,'JMS JME ',jms,jme
+   ! print *,'KMS KME ',kms,kme
 
-   print *,'ITS ITE ',its,ite
-   print *,'JTS JTE ',jts,jte
-   print *,'KTS KTE ',kts,kte
+   ! print *,'ITS ITE ',its,ite
+   ! print *,'JTS JTE ',jts,jte
+   ! print *,'KTS KTE ',kts,kte
 
    DO I=ITS,ITE
    DO J=JTS,JTE
@@ -814,6 +819,7 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
           P1D(k)        = P(i,j,k)
           DZ1D(k)       = DZ(i,j,k)
           W1D(k)        = W(i,j,k)
+          RHO_ERF1D(k)  = RHO(i,j,k)
 ! add cumulus tendencies, already decoupled
           qrcu1d(k)     = qrcuten(i,j,k)
           qscu1d(k)     = qscuten(i,j,k)
@@ -839,9 +845,10 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
       call MORR_TWO_MOMENT_MICRO(i,j,ITIMESTEP,kts,kte,QC_TEND1D, QI_TEND1D, QNI_TEND1D, QR_TEND1D,   &
                                  NI_TEND1D, NS_TEND1D, NR_TEND1D,               &
                                  QC1D, QI1D, QS1D, QR1D,NI1D, NS1D, NR1D,       &
-                                 T_TEND1D,QV_TEND1D, T1D, QV1D, P1D, DZ1D, W1D, &
+                                 T_TEND1D,QV_TEND1D, T1D, QV1D, P1D, DZ1D, W1D, RHO_ERF1D, &
                                  PRECPRT1D,SNOWRT1D,                            &
                                  SNOWPRT1D,GRPLPRT1D,                 & ! hm added 7/13/13
+                                 RAINONLYPRT1D,SNOWONLYPRT1D,         & ! ERF
                                  EFFC1D,EFFI1D,EFFS1D,EFFR1D,DT,                &
                                  QG_TEND1D,NG_TEND1D,QG1D,NG1D,EFFG1D,          &
                                  qrcu1d, qscu1d, qicu1d,                        &
@@ -879,7 +886,7 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
           EFFG(I,j,k)      = EFFG1D(K)
 
 ! wrf-chem
-          IF (flag_qndrop .AND. PRESENT( qndrop )) THEN
+          IF (PRESENT( qndrop )) THEN
              qndrop(i,j,k) = nc1d(k)
 !jdf         CSED3D(i,j,k) = CSED(k)
           END IF
@@ -904,9 +911,13 @@ SUBROUTINE MP_MORR_TWO_MOMENT(ITIMESTEP,                       &
       end do
 
 ! hm modified so that m2005 precip variables correctly match wrf precip variables
+      ! ERF: RAINNC is the total that fell, cloud water and cloud ice included;
+      ! SNOWNC is snow alone, rather than WRF's snow plus cloud ice, and
+      ! RAINONLYNC is rain alone
       RAINNC(i,j,KTS)     = RAINNC(I,J,KTS)+PRECPRT1D
       RAINNCV(i,j)    = PRECPRT1D
-      SNOWNC(i,j,KTS)     = SNOWNC(I,J,KTS)+SNOWPRT1D
+      RAINONLYNC(i,j,KTS) = RAINONLYNC(I,J,KTS)+RAINONLYPRT1D
+      SNOWNC(i,j,KTS)     = SNOWNC(I,J,KTS)+SNOWONLYPRT1D
       SNOWNCV(i,j)    = SNOWPRT1D
       GRAUPELNC(i,j,KTS)  = GRAUPELNC(I,J,KTS)+GRPLPRT1D
       GRAUPELNCV(i,j) = GRPLPRT1D
@@ -922,8 +933,9 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
       SUBROUTINE MORR_TWO_MOMENT_MICRO(i,j,istep,kts,kte,                                                   &
                                        QC3DTEN,QI3DTEN,QNI3DTEN,QR3DTEN,                              &
                                        NI3DTEN,NS3DTEN,NR3DTEN,QC3D,QI3D,QNI3D,QR3D,NI3D,NS3D,NR3D,   &
-                                       T3DTEN,QV3DTEN,T3D,QV3D,PRES,DZQ,W3D,PRECRT,SNOWRT,            &
+                                       T3DTEN,QV3DTEN,T3D,QV3D,PRES,DZQ,W3D,RHO_ERF,PRECRT,SNOWRT,    &
                                        SNOWPRT,GRPLPRT,                                               &
+                                       RAINONLYPRT,SNOWONLYPRT,                                       &
                                        EFFC,EFFI,EFFS,EFFR,DT,                                        &
                                        QG3DTEN,NG3DTEN,QG3D,NG3D,EFFG,qrcu1d,qscu1d, qicu1d,          &
                                        QGSTEN,QRSTEN,QISTEN,QNISTEN,QCSTEN,                           &
@@ -980,6 +992,7 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
       REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::  PRES               ! ATMOSPHERIC PRESSURE (PA)
       REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::  DZQ                ! DIFFERENCE IN HEIGHT ACROSS LEVEL (m)
       REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::  W3D                ! GRID-SCALE VERTICAL VELOCITY (M/S)
+      REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::  RHO_ERF            ! ERF DRY-AIR DENSITY (KG_DRY/M^3)
 ! below for wrf-chem
       REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::  nc3d
       REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::  nc3dten
@@ -1011,6 +1024,9 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 ! hm added 7/13/13
         REAL(C_DOUBLE) SNOWPRT      ! TOTAL CLOUD ICE PLUS SNOW PER TIME STEP (mm)
         REAL(C_DOUBLE) GRPLPRT      ! TOTAL GRAUPEL PER TIME STEP (mm)
+! ERF: the rain and the snow alone
+        REAL(C_DOUBLE) RAINONLYPRT  ! RAIN PER TIME STEP (mm)
+        REAL(C_DOUBLE) SNOWONLYPRT  ! SNOW (NOT CLOUD ICE) PER TIME STEP (mm)
 
         REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::   EFFC            ! DROPLET EFFECTIVE RADIUS (MICRON)
         REAL(C_DOUBLE), DIMENSION(KTS:KTE) ::   EFFI            ! CLOUD ICE EFFECTIVE RADIUS (MICRON)
@@ -1469,8 +1485,8 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 ! INUM = 1, SET CONSTANT DROPLET NUMBER
 
          IF (iinum.EQ.1) THEN
-! CONVERT NDCNST FROM CM-3 TO KG-1
-            NC3D(K)=NDCNST*1.E6/RHO(K)
+! NDCNST: #/CM^3 -> #/M^3; RHO_ERF: KG_DRY/M^3; NC3D: #/KG_DRY
+            NC3D(K)=NDCNST*1.E6/RHO_ERF(K)
          END IF
 
 ! GET SIZE DISTRIBUTION PARAMETERS
@@ -2073,8 +2089,8 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 ! INUM = 1, SET CONSTANT DROPLET NUMBER
 
          IF (iinum.EQ.1) THEN
-! CONVERT NDCNST FROM CM-3 TO KG-1
-            NC3D(K)=NDCNST*1.E6/RHO(K)
+! NDCNST: #/CM^3 -> #/M^3; RHO_ERF: KG_DRY/M^3; NC3D: #/KG_DRY
+            NC3D(K)=NDCNST*1.E6/RHO_ERF(K)
          END IF
 
 ! CALCULATE SIZE DISTRIBUTION PARAMETERS
@@ -2995,7 +3011,7 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 !CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
 
 ! CONSERVATION OF WATER
-! THIS IS ADOPTED LOOSELY FROM MM5 RESINER CODE. HOWEVER, HERE WE
+! THIS IS ADOPTED LOOSELY FROM RESINER CODE. HOWEVER, HERE WE
 ! ONLY ADJUST PROCESSES THAT ARE NEGATIVE, RATHER THAN ALL PROCESSES.
 
 ! IF MIXING RATIOS LESS THAN QSMALL, THEN NO DEPLETION OF WATER
@@ -3296,6 +3312,8 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 ! hm added 7/13/13
       SNOWPRT = 0.
       GRPLPRT = 0.
+      RAINONLYPRT = 0.
+      SNOWONLYPRT = 0.
 
 ! IF THERE ARE NO HYDROMETEORS, THEN SKIP TO END OF SUBROUTINE
       DO K = KTS,KTE
@@ -3621,6 +3639,8 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 ! hm added 7/13/13
         SNOWPRT = SNOWPRT+(FALOUTI(KTS)+FALOUTS(KTS))*DT/NSTEP
         GRPLPRT = GRPLPRT+(FALOUTG(KTS))*DT/NSTEP
+        RAINONLYPRT = RAINONLYPRT+(FALOUTR(KTS))*DT/NSTEP
+        SNOWONLYPRT = SNOWONLYPRT+(FALOUTS(KTS))*DT/NSTEP
       END DO
 
         DO K=KTS,KTE
@@ -4002,8 +4022,8 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
           END IF
 ! SWITCH FOR CONSTANT DROPLET NUMBER
           IF (iinum.EQ.1) THEN
-! CHANGE NDCNST FROM CM-3 TO KG-1
-             NC3D(K) = NDCNST*1.E6/RHO(K)
+! NDCNST: #/CM^3 -> #/M^3; RHO_ERF: KG_DRY/M^3; NC3D: #/KG_DRY
+             NC3D(K) = NDCNST*1.E6/RHO_ERF(K)
           END IF
 
       END DO !!! K LOOP
@@ -4205,32 +4225,32 @@ END SUBROUTINE MP_MORR_TWO_MOMENT
 !----------------------------------------------------------------------
 !  MATHEMATICAL CONSTANTS
 !----------------------------------------------------------------------
-      DATA ONE,HALF,TWELVE,TWO,ZERO/1.0E0,0.5E0,12.0E0,2.0E0,0.0E0/
+      DATA ONE,HALF,TWELVE,TWO,ZERO/1.0D0,0.5D0,12.0D0,2.0D0,0.0D0/
 
 
 !----------------------------------------------------------------------
 !  MACHINE DEPENDENT PARAMETERS
 !----------------------------------------------------------------------
-      DATA XBIG,XMININ,EPS/35.040E0,1.18E-38,1.19E-7/,XINF/3.4E38/
+      DATA XBIG,XMININ,EPS/35.040D0,1.18D-38,1.19D-7/,XINF/3.4D38/
 !----------------------------------------------------------------------
 !  NUMERATOR AND DENOMINATOR COEFFICIENTS FOR RATIONAL MINIMAX
 !     APPROXIMATION OVER (1,2).
 !----------------------------------------------------------------------
-      DATA P/-1.71618513886549492533811E+0,2.47656508055759199108314E+1,  &
-             -3.79804256470945635097577E+2,6.29331155312818442661052E+2,  &
-             8.66966202790413211295064E+2,-3.14512729688483675254357E+4,  &
-             -3.61444134186911729807069E+4,6.64561438202405440627855E+4/
-      DATA Q/-3.08402300119738975254353E+1,3.15350626979604161529144E+2,  &
-             -1.01515636749021914166146E+3,-3.10777167157231109440444E+3, &
-              2.25381184209801510330112E+4,4.75584627752788110767815E+3,  &
-            -1.34659959864969306392456E+5,-1.15132259675553483497211E+5/
+      DATA P/-1.71618513886549492533811D+0,2.47656508055759199108314D+1,  &
+             -3.79804256470945635097577D+2,6.29331155312818442661052D+2,  &
+             8.66966202790413211295064D+2,-3.14512729688483675254357D+4,  &
+             -3.61444134186911729807069D+4,6.64561438202405440627855D+4/
+      DATA Q/-3.08402300119738975254353D+1,3.15350626979604161529144D+2,  &
+             -1.01515636749021914166146D+3,-3.10777167157231109440444D+3, &
+              2.25381184209801510330112D+4,4.75584627752788110767815D+3,  &
+            -1.34659959864969306392456D+5,-1.15132259675553483497211D+5/
 !----------------------------------------------------------------------
 !  COEFFICIENTS FOR MINIMAX APPROXIMATION OVER (12, INF).
 !----------------------------------------------------------------------
-      DATA C/-1.910444077728E-03,8.4171387781295E-04,                      &
-           -5.952379913043012E-04,7.93650793500350248E-04,                                 &
-           -2.777777777777681622553E-03,8.333333333333333331554247E-02,    &
-            5.7083835261E-03/
+      DATA C/-1.910444077728D-03,8.4171387781295D-04,                      &
+           -5.952379913043012D-04,7.93650793500350248D-04,                                 &
+           -2.777777777777681622553D-03,8.333333333333333331554247D-02,    &
+            5.7083835261D-03/
 !----------------------------------------------------------------------
 !  STATEMENT FUNCTIONS FOR CONVERSION BETWEEN INTEGER AND FLOAT
 !----------------------------------------------------------------------

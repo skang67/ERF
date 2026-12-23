@@ -1,11 +1,27 @@
 #include <AMReX_GpuContainers.H>
 #include "ERF_SAM.H"
+#include "ERF_MicrophysicsConstants.H"
 #include "ERF_IndexDefines.H"
 #include "ERF_PlaneAverage.H"
 #include "ERF_EOS.H"
 #include "ERF_TileNoZ.H"
 
 using namespace amrex;
+
+namespace {
+
+amrex::Real copy_table_value_to_host (const amrex::TableData<amrex::Real, 1>& src,
+                                      const int lo,
+                                      const int hi,
+                                      const int k)
+{
+    amrex::TableData<amrex::Real, 1> host({lo}, {hi}, amrex::The_Pinned_Arena());
+    host.copy(src);
+    amrex::Gpu::streamSynchronize();
+    return host.const_table()(k);
+}
+
+} // namespace
 
 /**
  * Initializes the Microphysics module.
@@ -33,7 +49,7 @@ SAM::Init (const MultiFab& cons_in,
     m_detJ_cc   = detJ_cc.get();
 
     MicVarMap.resize(m_qmoist_size);
-    MicVarMap = {MicVar::rain_accum, MicVar::snow_accum, MicVar::graup_accum};
+    MicVarMap = {MicVar::rain_accum, MicVar::snow_accum, MicVar::graupel_accum, MicVar::precip_accum};
 
     // initialize microphysics variables
     for (auto ivar = 0; ivar < MicVar::NumVars; ++ivar) {
@@ -41,6 +57,9 @@ SAM::Init (const MultiFab& cons_in,
                                                         1, cons_in.nGrowVect());
         mic_fab_vars[ivar]->setVal(0.);
     }
+
+    m_sed.define(cons_in.boxArray(), cons_in.DistributionMap(),
+                 {RhoQ4_comp, RhoQ5_comp, RhoQ6_comp, RhoQ3_comp});
 
     // NOTE: For multi-level not all ranks will own a box.
     //       Furthermore, the plane average allocates space
@@ -78,8 +97,22 @@ SAM::Init (const MultiFab& cons_in,
 void
 SAM::Copy_State_to_Micro (const MultiFab& cons_in)
 {
+    Copy_State_to_Micro(cons_in, nullptr);
+}
+
+void
+SAM::Copy_State_to_Micro (const MultiFab& cons_in,
+                          const MultiFab* base_state)
+{
+    assert_base_state_available(base_state);
+    const bool use_anelastic_reference_pressure =
+        m_use_anelastic_reference_pressure;
+
     // Get the temperature, density, theta, qt and qp from input
-    for ( MFIter mfi(cons_in); mfi.isValid(); ++mfi) {
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+    for ( MFIter mfi(cons_in,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         const auto& box3d = mfi.growntilebox();
 
         auto states_array = cons_in.array(mfi);
@@ -101,34 +134,30 @@ SAM::Copy_State_to_Micro (const MultiFab& cons_in)
         auto theta_array = mic_fab_vars[MicVar::theta]->array(mfi);
         auto tabs_array  = mic_fab_vars[MicVar::tabs]->array(mfi);
         auto pres_array  = mic_fab_vars[MicVar::pres]->array(mfi);
+        const auto base_array = base_state ? base_state->const_array(mfi) : Array4<Real const>{};
+        const Real rdOcp = m_rdOcp;
 
         // Get pressure, theta, temperature, density, and qt, qp
         ParallelFor(box3d, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            rho_array(i,j,k)   = states_array(i,j,k,Rho_comp);
-            theta_array(i,j,k) = states_array(i,j,k,RhoTheta_comp)/states_array(i,j,k,Rho_comp);
-
-            qv_array(i,j,k)    = std::max(Real(0),states_array(i,j,k,RhoQ1_comp)/states_array(i,j,k,Rho_comp));
-            qc_array(i,j,k)    = std::max(Real(0),states_array(i,j,k,RhoQ2_comp)/states_array(i,j,k,Rho_comp));
-            qi_array(i,j,k)    = std::max(Real(0),states_array(i,j,k,RhoQ3_comp)/states_array(i,j,k,Rho_comp));
-            qn_array(i,j,k)    = qc_array(i,j,k) + qi_array(i,j,k);
-            qt_array(i,j,k)    = qv_array(i,j,k) + qn_array(i,j,k);
-
-            qpr_array(i,j,k)   = std::max(Real(0),states_array(i,j,k,RhoQ4_comp)/states_array(i,j,k,Rho_comp));
-            qps_array(i,j,k)   = std::max(Real(0),states_array(i,j,k,RhoQ5_comp)/states_array(i,j,k,Rho_comp));
-            qpg_array(i,j,k)   = std::max(Real(0),states_array(i,j,k,RhoQ6_comp)/states_array(i,j,k,Rho_comp));
-             qp_array(i,j,k)   = qpr_array(i,j,k) + qps_array(i,j,k) + qpg_array(i,j,k);
-
-            tabs_array(i,j,k)  = getTgivenRandRTh(states_array(i,j,k,Rho_comp),
-                                                  states_array(i,j,k,RhoTheta_comp),
-                                                  qv_array(i,j,k));
-            pres_array(i,j,k)  = getPgivenRTh(states_array(i,j,k,RhoTheta_comp), qv_array(i,j,k)) * Real(0.01);
+            sam_copy_state_to_micro_cell(
+                states_array, base_array, rho_array, theta_array, qv_array,
+                qc_array, qi_array, qn_array, qt_array, qpr_array, qps_array,
+                qpg_array, qp_array, tabs_array, pres_array, rdOcp,
+                use_anelastic_reference_pressure, i, j, k);
         });
     }
 }
 
+void
+SAM::Update_Micro_Vars (MultiFab& cons_in,
+                        const MultiFab* base_state)
+{
+    Copy_State_to_Micro(cons_in, base_state);
+    Compute_Coefficients(m_use_anelastic_reference_pressure);
+}
 
-void SAM::Compute_Coefficients ()
+void SAM::Compute_Coefficients (const bool use_anelastic_reference_pressure)
 {
     auto accrrc_t  = accrrc.table();
     auto accrsi_t  = accrsi.table();
@@ -159,96 +188,114 @@ void SAM::Compute_Coefficients ()
     PlaneAverage rho_ave(mic_fab_vars[MicVar::rho].get(), m_geom, m_axis);
     PlaneAverage theta_ave(mic_fab_vars[MicVar::theta].get(), m_geom, m_axis);
     PlaneAverage qv_ave(mic_fab_vars[MicVar::qv].get(), m_geom, m_axis);
+    PlaneAverage pres_ave(mic_fab_vars[MicVar::pres].get(), m_geom, m_axis);
+    PlaneAverage tabs_ave(mic_fab_vars[MicVar::tabs].get(), m_geom, m_axis);
     rho_ave.compute_averages(ZDir(), rho_ave.field());
-    theta_ave.compute_averages(ZDir(), theta_ave.field());
-    qv_ave.compute_averages(ZDir(), qv_ave.field());
+    if (use_anelastic_reference_pressure) {
+        pres_ave.compute_averages(ZDir(), pres_ave.field());
+        tabs_ave.compute_averages(ZDir(), tabs_ave.field());
+    } else {
+        theta_ave.compute_averages(ZDir(), theta_ave.field());
+        qv_ave.compute_averages(ZDir(), qv_ave.field());
+    }
 
     // get host variable rho, and rhotheta
     int ncell = rho_ave.ncell_line();
 
     Gpu::HostVector<Real> rho_h(ncell), theta_h(ncell), qv_h(ncell);
+    Gpu::HostVector<Real> pres_h(ncell), tabs_h(ncell);
     rho_ave.line_average(0, rho_h);
-    theta_ave.line_average(0, theta_h);
-    qv_ave.line_average(0, qv_h);
+    if (use_anelastic_reference_pressure) {
+        pres_ave.line_average(0, pres_h);
+        tabs_ave.line_average(0, tabs_h);
+    } else {
+        theta_ave.line_average(0, theta_h);
+        qv_ave.line_average(0, qv_h);
+    }
 
     // copy data to device
     Gpu::DeviceVector<Real> rho_d(ncell), theta_d(ncell), qv_d(ncell);
+    Gpu::DeviceVector<Real> pres_d(ncell), tabs_d(ncell);
     Gpu::copyAsync(Gpu::hostToDevice, rho_h.begin(), rho_h.end(), rho_d.begin());
-    Gpu::copyAsync(Gpu::hostToDevice, theta_h.begin(), theta_h.end(), theta_d.begin());
-    Gpu::copyAsync(Gpu::hostToDevice, qv_h.begin(), qv_h.end(), qv_d.begin());
+    if (use_anelastic_reference_pressure) {
+        Gpu::copyAsync(Gpu::hostToDevice, pres_h.begin(), pres_h.end(), pres_d.begin());
+        Gpu::copyAsync(Gpu::hostToDevice, tabs_h.begin(), tabs_h.end(), tabs_d.begin());
+    } else {
+        Gpu::copyAsync(Gpu::hostToDevice, theta_h.begin(), theta_h.end(), theta_d.begin());
+        Gpu::copyAsync(Gpu::hostToDevice, qv_h.begin(), qv_h.end(), qv_d.begin());
+    }
     Gpu::streamSynchronize();
 
     Real* rho_dptr   = rho_d.data();
     Real* theta_dptr = theta_d.data();
     Real* qv_dptr    = qv_d.data();
+    Real* pres_dptr  = pres_d.data();
+    Real* tabs_dptr  = tabs_d.data();
 
     ParallelFor(nlev, [=] AMREX_GPU_DEVICE (int k) noexcept
     {
-        Real RhoTheta = rho_dptr[k]*theta_dptr[k];
-        Real pressure = getPgivenRTh(RhoTheta, qv_dptr[k]);
         rho1d_t(k)    = rho_dptr[k];
-        pres1d_t(k)   = pressure*Real(0.01);
-        // NOTE: Limit the temperature to the melting point of ice to avoid a divide by
-        //       0 condition when computing the cold evaporation coefficients. This should
-        //       not affect results since evaporation requires snow/graupel to be present
-        //       and thus T<Real(273.16)
-        tabs1d_t(k)   = std::min(getTgivenRandRTh(rho_dptr[k], RhoTheta, qv_dptr[k]),Real(273.16));
+        if (use_anelastic_reference_pressure) {
+            pres1d_t(k) = pres_dptr[k];
+            tabs1d_t(k) = amrex::min(tabs_dptr[k], Real(273.16));
+        } else {
+            Real RhoTheta = rho_dptr[k]*theta_dptr[k];
+            Real pressure = getPgivenRTh(RhoTheta, qv_dptr[k]);
+            pres1d_t(k) = sam_pa_to_mbar(pressure);
+            // NOTE: Limit the temperature to the melting point of ice to avoid
+            // a divide by 0 condition when computing cold coefficients.
+            tabs1d_t(k) = amrex::min(getTgivenRandRTh(rho_dptr[k], RhoTheta, qv_dptr[k]),
+                                     Real(273.16));
+        }
     });
 
     if(round(gam3) != 2) {
-        std::cout << "cannot compute gamma-function in Microphysics::Init" << std::endl;
-        std::exit(-1);
+        amrex::Abort("cannot compute gamma-function in Microphysics::Init");
     }
 
     // Populate all the coefficients
+    const SatMethod sat_method = SolverChoice::saturation_method;
     ParallelFor(nlev, [=] AMREX_GPU_DEVICE (int k) noexcept
     {
-        Real Prefactor;
-        Real pratio = sqrt(Real(1.29) / rho1d_t(k));
-        //Real rrr1   = Real(393.0)/(tabs1d_t(k)+Real(120.0))*std::pow((tabs1d_t(k)/Real(273.0)),Real(1.5));
-        //Real rrr2   = std::pow((tabs1d_t(k)/Real(273.0)),Real(1.94))*(Real(1000.0)/pres1d_t(k));
-        Real estw   = Real(100.0)*erf_esatw(tabs1d_t(k));
-        Real esti   = Real(100.0)*erf_esati(tabs1d_t(k));
-
-        // accretion by snow:
-        Real coef1   = fourth * PI * nzeros * a_snow * gams1 * pratio/pow((PI * rhos * nzeros/rho1d_t(k) ) , ((three+b_snow)/Real(4.0)));
-        Real coef2   = exp(Real(0.025)*(tabs1d_t(k) - Real(273.15)));
-        accrsi_t(k)  =  coef1 * coef2 * esicoef;
-        accrsc_t(k)  =  coef1 * esccoef;
-        coefice_t(k) =  coef2;
-
-        // evaporation of snow:
-        coef1 = (lsub/(tabs1d_t(k)*R_v)-one)*lsub/(therco*tabs1d_t(k));
-        coef2 = R_v * R_d / (diffelq * esti);
-        Prefactor = two * PI * nzeros / (rho1d_t(k) * (coef1 + coef2));
-        Prefactor *= (two/PI); // Shape factor snow
-        evaps1_t(k) = Prefactor * Real(0.65) * sqrt(rho1d_t(k) / (PI * rhos * nzeros));
-        evaps2_t(k) = Prefactor * Real(0.44) * sqrt(a_snow * rho1d_t(k) / muelq) * gams2
-                    * sqrt(pratio) * pow(rho1d_t(k) / (PI * rhos * nzeros) , ((Real(5.0)+b_snow)/Real(8.0)));
-
-        // accretion by graupel:
-        coef1 = fourth*PI*nzerog*a_grau*gamg1*pratio/pow((PI*rhog*nzerog/rho1d_t(k)) , ((three+b_grau)/Real(4.0)));
-        coef2 = exp(Real(0.025)*(tabs1d_t(k) - Real(273.15)));
-        accrgi_t(k) = coef1 * coef2 * egicoef;
-        accrgc_t(k) = coef1 * egccoef;
-
-        // evaporation of graupel:
-        coef1 = (lsub/(tabs1d_t(k)*R_v)-one)*lsub/(therco*tabs1d_t(k));
-        coef2 = R_v * R_d / (diffelq * esti);
-        Prefactor = two * PI * nzerog / (rho1d_t(k) * (coef1 + coef2)); // Shape factor for graupel is 1
-        evapg1_t(k) = Prefactor * Real(0.78) * sqrt(rho1d_t(k) / (PI * rhog * nzerog));
-        evapg2_t(k) = Prefactor * Real(0.31) * sqrt(a_grau * rho1d_t(k) / muelq) * gamg2
-                    * sqrt(pratio) * pow(rho1d_t(k) / (PI * rhog * nzerog) , ((Real(5.0)+b_grau)/Real(8.0)));
-
-        // accretion by rain:
-        accrrc_t(k) = fourth * PI * nzeror * a_rain * gamr1 * pratio/pow((PI * rhor * nzeror / rho1d_t(k)) , ((three+b_rain)/Real(4.)))* erccoef;
-
-        // evaporation of rain:
-        coef1 = (lcond/(tabs1d_t(k)*R_v)-one)*lcond/(therco*tabs1d_t(k));
-        coef2 = R_v * R_d / (diffelq * estw);
-        Prefactor = two * PI * nzeror / (rho1d_t(k) * (coef1 + coef2)); // Shape factor for rain is 1
-        evapr1_t(k) = Prefactor * Real(0.78) * sqrt(rho1d_t(k) / (PI * rhor * nzeror));
-        evapr2_t(k) = Prefactor * Real(0.31) * sqrt(a_rain * rho1d_t(k) / muelq) * gamr2
-                    * sqrt(pratio) * pow(rho1d_t(k) / (PI * rhor * nzeror) , ((Real(5.0)+b_rain)/Real(8.0)));
+        const SAMCoefficientRow row =
+            sam_compute_coefficient_row(rho1d_t(k), tabs1d_t(k),
+                                        gamr1, gamr2, gams1, gams2, gamg1, gamg2,
+                                        sat_method);
+        accrrc_t(k) = row.accrrc;
+        accrsi_t(k) = row.accrsi;
+        accrsc_t(k) = row.accrsc;
+        coefice_t(k) = row.coefice;
+        evaps1_t(k) = row.evaps1;
+        evaps2_t(k) = row.evaps2;
+        accrgi_t(k) = row.accrgi;
+        accrgc_t(k) = row.accrgc;
+        evapg1_t(k) = row.evapg1;
+        evapg2_t(k) = row.evapg2;
+        evapr1_t(k) = row.evapr1;
+        evapr2_t(k) = row.evapr2;
     });
+
+    // Wait for the kernels before the vectors are freed
+    Gpu::streamSynchronize();
+}
+
+SAMCoefficientRow
+SAM::CoefficientRowAt (const int k) const
+{
+    AMREX_ALWAYS_ASSERT(k >= zlo && k <= zhi);
+
+    SAMCoefficientRow row{};
+    row.accrrc = copy_table_value_to_host(accrrc, zlo, zhi, k);
+    row.accrsi = copy_table_value_to_host(accrsi, zlo, zhi, k);
+    row.accrsc = copy_table_value_to_host(accrsc, zlo, zhi, k);
+    row.coefice = copy_table_value_to_host(coefice, zlo, zhi, k);
+    row.evaps1 = copy_table_value_to_host(evaps1, zlo, zhi, k);
+    row.evaps2 = copy_table_value_to_host(evaps2, zlo, zhi, k);
+    row.accrgi = copy_table_value_to_host(accrgi, zlo, zhi, k);
+    row.accrgc = copy_table_value_to_host(accrgc, zlo, zhi, k);
+    row.evapg1 = copy_table_value_to_host(evapg1, zlo, zhi, k);
+    row.evapg2 = copy_table_value_to_host(evapg2, zlo, zhi, k);
+    row.evapr1 = copy_table_value_to_host(evapr1, zlo, zhi, k);
+    row.evapr2 = copy_table_value_to_host(evapr2, zlo, zhi, k);
+    return row;
 }

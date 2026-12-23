@@ -5,7 +5,7 @@ max_step = 10
 
 amrex.fpe_trap_invalid = 1
 
-erf.anelastic = 1
+erf.compressibility_type = Anelastic
 
 erf.init_type = Uniform
 
@@ -34,13 +34,6 @@ yhi.theta = 285.
 zlo.theta = 299.
 zhi.theta = 280.
 
-xlo.density = 1.2225686
-xhi.density = 1.2225686
-ylo.density = 1.2225686
-yhi.density = 1.2225686
-zlo.density = 1.2225686
-zhi.density = 1.2225686
-
 # TIME STEP CONTROL
 #erf.cfl            = 0.9
 erf.fixed_dt      = 0.025
@@ -66,8 +59,9 @@ erf.use_gravity = true
 
 # SOLVER CHOICE
 erf.molec_diff_type  = "None"
-erf.alpha_T = 0.0
-erf.alpha_C = 0.0
+
+# The implicit vertical scalar solve does not support Dirichlet (prescribed theta) z walls
+erf.vert_implicit = false
 
 erf.les_type  = "Smagorinsky"
 erf.Cs        = 0.1

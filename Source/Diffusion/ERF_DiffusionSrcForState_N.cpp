@@ -1,6 +1,7 @@
 #include "ERF_Diffusion.H"
+#include "ERF_ScalarDiffusion.H"
+#include "ERF_NativeScalarDiffusion.H"
 #include "ERF_EddyViscosity.H"
-#include "ERF_PBLModels.H"
 
 using namespace amrex;
 
@@ -20,22 +21,23 @@ using namespace amrex;
  * @param[in]  yflux flux in y-dir
  * @param[in]  zflux flux in z-dir
  * @param[in]  cellSizeInv inverse cell size array
- * @param[in]  SmnSmn_a strain rate magnitude
- * @param[in]  mf_m map factor at cell center
- * @param[in]  mf_u map factor at x-face
- * @param[in]  mf_v map factor at y-face
+ * @param[in]  mf_mx x map factor at cell centers
+ * @param[in]  mf_ux x map factor at x-faces
+ * @param[in]  mf_vx x map factor at y-faces
+ * @param[in]  mf_my y map factor at cell centers
+ * @param[in]  mf_uy y map factor at x-faces
+ * @param[in]  mf_vy y map factor at y-faces
  * @param[inout]  hfx_z heat flux in z-dir
  * @param[inout]  qfx1_z heat flux in z-dir
  * @param[out]    qfx2_z heat flux in z-dir
- * @param[in]  diss dissipation of TKE
  * @param[in]  mu_turb turbulent viscosity
- * @param[in]  diffChoice container of diffusion parameters
- * @param[in]  turbChoice container of turbulence parameters
- * @param[in]  tm_arr theta mean array
- * @param[in]  grav_gpu gravity vector
+ * @param[in]  solverChoice container of solver and diffusion parameters
+ * @param[in]  level AMR level
  * @param[in]  bc_ptr container with boundary conditions
  * @param[in]  use_SurfLayer whether we have turned on subgrid diffusion
  * @param[in]  implicit_fac -- factor of implicitness for vertical differences only
+ * @param[in]  reflux_flx   if not null, face views (indexed by state component) to which the
+ *                           fluxes of each component are added for refluxing
  */
 void
 DiffusionSrcForState_N (const Box& bx, const Box& domain,
@@ -49,527 +51,149 @@ DiffusionSrcForState_N (const Box& bx, const Box& domain,
                         const Array4<Real>& yflux,
                         const Array4<Real>& zflux,
                         const GpuArray<Real, AMREX_SPACEDIM>& cellSizeInv,
-                        const Array4<const Real>& SmnSmn_a,
                         const Array4<const Real>& mf_mx,
                         const Array4<const Real>& mf_ux,
                         const Array4<const Real>& mf_vx,
                         const Array4<const Real>& mf_my,
                         const Array4<const Real>& mf_uy,
                         const Array4<const Real>& mf_vy,
+                              Array4<      Real>& hfx_x,
+                              Array4<      Real>& hfx_y,
                               Array4<      Real>& hfx_z,
+                              Array4<      Real>& qfx1_x,
+                              Array4<      Real>& qfx1_y,
                               Array4<      Real>& qfx1_z,
                               Array4<      Real>& qfx2_z,
-                              Array4<      Real>& diss,
                         const Array4<const Real>& mu_turb,
                         const SolverChoice &solverChoice,
                         const int level,
-                        const Array4<const Real>& tm_arr,
-                        const GpuArray<Real,AMREX_SPACEDIM> grav_gpu,
                         const BCRec* bc_ptr,
                         const bool use_SurfLayer,
-                        const Real implicit_fac)
+                        const Vector<std::unique_ptr<SurfaceLayer>>& SurfLayer,
+                        const Real implicit_fac,
+                        const ScalarDiffusionRefluxViews* reflux_flx,
+                        const Array4<const Real>& wall_face33,
+                        const Array4<const Real>& wall_hfx,
+                        const Array4<const Real>& wall_qfx)
 {
     BL_PROFILE_VAR("DiffusionSrcForState_N()",DiffusionSrcForState_N);
 
     const Real explicit_fac = one - implicit_fac;
 
-#include "ERF_SetupDiff.H"
-    Real l_abs_g      = std::abs(grav_gpu[2]);
-
-    const Real dz_inv = cellSizeInv[2];
+#include "ERF_SetupScalarDiffusion.H"
 
     for (int n(0); n<num_comp; ++n) {
         const int qty_index = start_comp + n;
+        const NativeScalarDiffusionPolicy native_policy =
+            ResolveNativeScalarDiffusionPolicy(qty_index, diffChoice);
 
-    // Constant alpha & Turb model
-    if (l_consA && l_turb) {
-        ParallelFor(xbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-            const int prim_scal_index = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ? PrimScalar_comp : prim_index;
+        ScalarDiffusionFieldViews field;
+        field.scalar = cell_prim;
+        field.scalar_comp = native_policy.scalar_comp;
+        field.density = cell_data;
+        field.rho_comp = Rho_comp;
+        field.mu_turb = mu_turb;
+        field.xflux = xflux;
+        field.yflux = yflux;
+        field.zflux = zflux;
+        field.flux_comp = native_policy.flux_comp;
+        field.rhs = cell_rhs;
+        field.rhs_comp = native_policy.rhs_comp;
 
-            Real rhoFace  = myhalf * ( cell_data(i, j, k, Rho_comp) + cell_data(i-1, j, k, Rho_comp) );
-            Real rhoAlpha = rhoFace * d_alpha_eff[prim_scal_index];
-            rhoAlpha += myhalf * ( mu_turb(i  , j, k, d_eddy_diff_idx[prim_scal_index])
-                              + mu_turb(i-1, j, k, d_eddy_diff_idx[prim_scal_index]) );
+        ScalarDiffusionFluxPolicy flux_policy;
+        flux_policy.coefficients = native_policy.coefficients;
+        flux_policy.coefficient_mode = {l_consA, l_turb};
+        flux_policy.surface = {
+            SurfLayer_xlo, SurfLayer_xhi, SurfLayer_ylo, SurfLayer_yhi,
+            SurfLayer_zlo, SurfLayer_zhi
+        };
+        if (native_policy.is_theta) {
+            flux_policy.prescribed.use_x_on_side = true;
+            flux_policy.prescribed.use_y_on_side = true;
+            flux_policy.prescribed.use_z_on_side = true;
+            flux_policy.prescribed.x = Array4<const Real>(hfx_x);
+            flux_policy.prescribed.y = Array4<const Real>(hfx_y);
+            flux_policy.prescribed.z = Array4<const Real>(hfx_z);
+            flux_policy.diagnostic.enabled = true;
+            flux_policy.diagnostic.z = hfx_z;
+        } else if (native_policy.is_q1) {
+            flux_policy.prescribed.use_x_on_side = true;
+            flux_policy.prescribed.use_y_on_side = true;
+            flux_policy.prescribed.use_z_on_side = true;
+            flux_policy.prescribed.x = Array4<const Real>(qfx1_x);
+            flux_policy.prescribed.y = Array4<const Real>(qfx1_y);
+            flux_policy.prescribed.z = Array4<const Real>(qfx1_z);
+            flux_policy.diagnostic.enabled = true;
+            flux_policy.diagnostic.z = qfx1_z;
+        } else if (native_policy.is_q2) {
+            flux_policy.diagnostic.enabled = true;
+            flux_policy.diagnostic.write_on_surface = true;
+            flux_policy.diagnostic.z = qfx2_z;
+        }
 
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_xlo = ( (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind && u(dom_lo.x,j,k) >= zero) );
-            ext_dir_on_xlo &= (i == dom_lo.x);
-
-            bool ext_dir_on_xhi = ( (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind && u(dom_hi.x+1,j,k) <= zero) );
-            ext_dir_on_xlo &= (i == dom_hi.x+1);
-
-            if (ext_dir_on_xlo) {
-                xflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i-1, j, k, prim_index)
-                                                 + three * cell_prim(i  , j, k, prim_index)
-                                            - (one/three) * cell_prim(i+1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else if (ext_dir_on_xhi) {
-                xflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i  , j, k, prim_index)
-                                                 - three * cell_prim(i-1, j, k, prim_index)
-                                            + (one/three) * cell_prim(i-2, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else {
-                xflux(i,j,k) = -rhoAlpha * (  cell_prim(i  , j, k, prim_index)
-                                            - cell_prim(i-1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
+        BuildScalarDiffusionFluxes_N(
+            bx, domain, field, flux_policy, cellSizeInv, u, v, mf_ux, mf_uy,
+            mf_vx, mf_vy, bc_ptr, native_policy.bc_comp);
+        if (native_policy.scale_raw_vertical_flux) {
+            ScaleScalarDiffusionVerticalFlux(
+                zbx, zflux, field.flux_comp, explicit_fac);
+        }
+        // Fraction-stress immersed wall law: no diffusive flux of any scalar (theta, TKE, the
+        // passive scalars, the moisture species) through the bottom face of the wall cell, as
+        // through zlo on flat ground (ERF_ImmersedWallCell.H). The surface carries the wall heat
+        // flux and the wall moisture flux of the wall law (below), both applied as sources in the
+        // wall cell by the immersed scalar forcing.
+        if (wall_face33) {
+            const int fc = field.flux_comp;
+            const Box mbx = zbx & amrex::convert(Box(wall_face33), zbx.ixType());
+            ParallelFor(mbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+            {
+                zflux(i,j,k,fc) *= wall_face33(i,j,k);
+            });
+            // the qv and qc face-flux diagnostics were filled from the open face: close them the
+            // same way (the TKE buoyancy sources read qfx1_z); on the wall face the water vapor
+            // flux is the wall moisture flux of the wall law (rho times the kinematic flux, as the
+            // surface layer writes it at zlo), zero without a surface moisture condition; the
+            // cloud-water face is zero. wall_qfx has no ghost cells (see wall_hfx below).
+            if ((native_policy.is_q1 && qfx1_z) || (native_policy.is_q2 && qfx2_z)) {
+                const Array4<Real>& qfx_z = native_policy.is_q1 ? qfx1_z : qfx2_z;
+                const Array4<const Real> q_wall_arr = native_policy.is_q1 ? wall_qfx : Array4<const Real>{};
+                const Box qbx = mbx & amrex::convert(Box(qfx_z), zbx.ixType());
+                ParallelFor(qbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                {
+                    const Real f_wall = (q_wall_arr && q_wall_arr.contains(i,j,k))
+                                      ? cell_data(i,j,k,Rho_comp) * q_wall_arr(i,j,k) : zero;
+                    qfx_z(i,j,k) = (wall_face33(i,j,k) == zero) ? f_wall : wall_face33(i,j,k) * qfx_z(i,j,k);
+                });
             }
-        });
-        ParallelFor(ybx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-            const int prim_scal_index = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ? PrimScalar_comp : prim_index;
-
-            Real rhoFace  = myhalf * ( cell_data(i, j, k, Rho_comp) + cell_data(i, j-1, k, Rho_comp) );
-            Real rhoAlpha = rhoFace * d_alpha_eff[prim_scal_index];
-            rhoAlpha += myhalf * ( mu_turb(i, j  , k, d_eddy_diff_idy[prim_scal_index])
-                              + mu_turb(i, j-1, k, d_eddy_diff_idy[prim_scal_index]) );
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-            bool ext_dir_on_ylo = ( (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind && v(i,dom_lo.y,k) >= zero) );
-            ext_dir_on_ylo &= (j == dom_lo.y);
-            bool ext_dir_on_yhi = ( (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind && v(i,dom_hi.y+1,k) <= zero) );
-            ext_dir_on_yhi &= (j == dom_hi.y+1);
-
-            if (ext_dir_on_ylo) {
-                yflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j-1, k, prim_index)
-                                                 + three * cell_prim(i, j  , k, prim_index)
-                                            - (one/three) * cell_prim(i, j+1, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else if (ext_dir_on_yhi) {
-                yflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j  , k, prim_index)
-                                                 - three * cell_prim(i, j-1, k, prim_index)
-                                            + (one/three) * cell_prim(i, j-2, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else {
-                yflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j-1, k, prim_index)) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
+            if (qty_index == RhoTheta_comp && hfx_z) {
+                // the TKE buoyancy reads hfx_z: on the wall face it is the wall heat flux of the
+                // wall law (rho times the kinematic flux, as the surface layer writes it at zlo).
+                // wall_hfx has no ghost cells: on the top face of a box split in z (never with
+                // amr.no_box_split_dir = 2) the face reads zero here and its value from the box above
+                const Box hbx = mbx & amrex::convert(Box(hfx_z), zbx.ixType());
+                ParallelFor(hbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                {
+                    const Real q_wall = (wall_hfx && wall_hfx.contains(i,j,k))
+                                      ? cell_data(i,j,k,Rho_comp) * wall_hfx(i,j,k) : zero;
+                    hfx_z(i,j,k) = (wall_face33(i,j,k) == zero) ? q_wall : wall_face33(i,j,k) * hfx_z(i,j,k);
+                });
             }
-        });
-        ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-            const int prim_scal_index = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ? PrimScalar_comp : prim_index;
-
-            Real rhoFace  = myhalf * ( cell_data(i, j, k, Rho_comp) + cell_data(i, j, k-1, Rho_comp) );
-            Real rhoAlpha = rhoFace * d_alpha_eff[prim_scal_index];
-            rhoAlpha += myhalf * ( mu_turb(i, j, k  , d_eddy_diff_idz[prim_scal_index])
-                              + mu_turb(i, j, k-1, d_eddy_diff_idz[prim_scal_index]) );
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_zlo = ( ((bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_lo.z);
-            bool ext_dir_on_zhi = ( ((bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_hi.z+1);
-            bool SurfLayer_on_zlo = ( use_SurfLayer && k==dom_lo.z);
-
-            if (ext_dir_on_zlo) {
-                zflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j, k-1, prim_index)
-                                                 + three * cell_prim(i, j, k  , prim_index)
-                                            - (one/three) * cell_prim(i, j, k+1, prim_index) ) * dz_inv;
-            } else if (ext_dir_on_zhi) {
-                zflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j, k  , prim_index)
-                                                 - three * cell_prim(i, j, k-1, prim_index)
-                                            + (one/three) * cell_prim(i, j, k-2, prim_index) ) * dz_inv;
-            } else if (SurfLayer_on_zlo && (qty_index == RhoTheta_comp)) {
-                zflux(i,j,k) = hfx_z(i,j,0);
-            } else if (SurfLayer_on_zlo && (qty_index == RhoQ1_comp)) {
-                zflux(i,j,k) = qfx1_z(i,j,0);
-            } else {
-                zflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j, k-1, prim_index)) * dz_inv;
-            }
-
-            if (qty_index == RhoTheta_comp) {
-                if (!SurfLayer_on_zlo) {
-                    hfx_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ1_comp) {
-                if (!SurfLayer_on_zlo) {
-                    qfx1_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ2_comp) {
-                qfx2_z(i,j,k) = zflux(i,j,k);
-            }
-        });
-    // Constant rho*alpha & Turb model
-    } else if (l_turb) {
-        ParallelFor(xbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoAlpha = d_alpha_eff[prim_index];
-            rhoAlpha += myhalf * ( mu_turb(i  , j, k, d_eddy_diff_idx[prim_index])
-                              + mu_turb(i-1, j, k, d_eddy_diff_idx[prim_index]) );
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_xlo = ( (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind && u(dom_lo.x,j,k) >= zero) );
-            ext_dir_on_xlo &= (i == dom_lo.x);
-
-            bool ext_dir_on_xhi = ( (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind && u(dom_hi.x+1,j,k) <= zero) );
-            ext_dir_on_xhi &= (i == dom_hi.x+1);
-
-            if (ext_dir_on_xlo) {
-                xflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i-1, j, k, prim_index)
-                                                 + three * cell_prim(i  , j, k, prim_index)
-                                            - (one/three) * cell_prim(i+1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else if (ext_dir_on_xhi) {
-                xflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i  , j, k, prim_index)
-                                                 - three * cell_prim(i-1, j, k, prim_index)
-                                            + (one/three) * cell_prim(i-2, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else {
-                xflux(i,j,k) = -rhoAlpha * ( cell_prim(i  , j, k, prim_index)
-                                           - cell_prim(i-1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            }
-        });
-        ParallelFor(ybx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoAlpha = d_alpha_eff[prim_index];
-            rhoAlpha += myhalf * ( mu_turb(i, j  , k, d_eddy_diff_idy[prim_index])
-                              + mu_turb(i, j-1, k, d_eddy_diff_idy[prim_index]) );
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_ylo = ( (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind && v(i,dom_lo.y,k) >= zero) );
-            ext_dir_on_ylo &= (j == dom_lo.y);
-
-            bool ext_dir_on_yhi = ( (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind && v(i,dom_hi.y+1,k) <= zero) );
-            ext_dir_on_yhi &= (j == dom_hi.y+1);
-
-            if (ext_dir_on_ylo) {
-                yflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j-1, k, prim_index)
-                                                 + three * cell_prim(i, j  , k, prim_index)
-                                            - (one/three) * cell_prim(i, j+1, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else if (ext_dir_on_yhi) {
-                yflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j  , k, prim_index)
-                                                 - three * cell_prim(i, j-1, k, prim_index)
-                                            + (one/three) * cell_prim(i, j-2, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else {
-              yflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j-1, k, prim_index)) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            }
-        });
-        ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoAlpha = d_alpha_eff[prim_index];
-            rhoAlpha += myhalf * ( mu_turb(i, j, k  , d_eddy_diff_idz[prim_index])
-                              + mu_turb(i, j, k-1, d_eddy_diff_idz[prim_index]) );
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-            bool ext_dir_on_zlo = ( ((bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_lo.z);
-            bool ext_dir_on_zhi = ( ((bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_hi.z+1);
-            bool SurfLayer_on_zlo = ( use_SurfLayer && k == dom_lo.z);
-
-            if (ext_dir_on_zlo) {
-                zflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j, k-1, prim_index)
-                                                 + three * cell_prim(i, j, k  , prim_index)
-                                            - (one/three) * cell_prim(i, j, k+1, prim_index) ) * dz_inv;
-            } else if (ext_dir_on_zhi) {
-                zflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j, k  , prim_index)
-                                                 - three * cell_prim(i, j, k-1, prim_index)
-                                            + (one/three) * cell_prim(i, j, k-2, prim_index) ) * dz_inv;
-            } else if (SurfLayer_on_zlo && (qty_index == RhoTheta_comp)) {
-                zflux(i,j,k) = hfx_z(i,j,0);
-            } else if (SurfLayer_on_zlo && (qty_index == RhoQ1_comp)) {
-                zflux(i,j,k) = qfx1_z(i,j,0);
-            } else {
-                zflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j, k-1, prim_index)) * dz_inv;
-            }
-
-            if (qty_index == RhoTheta_comp) {
-                if (!SurfLayer_on_zlo) {
-                    hfx_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ1_comp) {
-                if (!SurfLayer_on_zlo) {
-                    qfx1_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ2_comp) {
-                qfx2_z(i,j,k) = zflux(i,j,k);
-            }
-        });
-    // Constant alpha & no LES/PBL model
-    } else if(l_consA) {
-        ParallelFor(xbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoFace  = myhalf * ( cell_data(i, j, k, Rho_comp) + cell_data(i-1, j, k, Rho_comp) );
-            Real rhoAlpha = rhoFace * d_alpha_eff[prim_index];
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_xlo = ( (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind && u(dom_lo.x,j,k) >= zero) );
-            ext_dir_on_xlo &= (i == dom_lo.x);
-
-            bool ext_dir_on_xhi = ( (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind && u(dom_hi.x+1,j,k) <= zero) );
-            ext_dir_on_xhi &= (i == dom_hi.x+1);
-
-            if (ext_dir_on_xlo) {
-                xflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i-1, j, k, prim_index)
-                                                 + three * cell_prim(i  , j, k, prim_index)
-                                            - (one/three) * cell_prim(i+1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else if (ext_dir_on_xhi) {
-                xflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i  , j, k, prim_index)
-                                                 - three * cell_prim(i-1, j, k, prim_index)
-                                            + (one/three) * cell_prim(i-2, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else {
-                xflux(i,j,k) = -rhoAlpha * ( cell_prim(i  , j, k, prim_index)
-                                           - cell_prim(i-1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            }
-        });
-        ParallelFor(ybx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoFace  = myhalf * ( cell_data(i, j, k, Rho_comp) + cell_data(i, j-1, k, Rho_comp) );
-            Real rhoAlpha = rhoFace * d_alpha_eff[prim_index];
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_ylo = ( (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind && v(i,dom_lo.y,k) >= zero) );
-            ext_dir_on_ylo &= (j == dom_lo.y);
-
-            bool ext_dir_on_yhi = ( (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind && v(i,dom_hi.y+1,k) <= zero) );
-            ext_dir_on_yhi &= (j == dom_hi.y+1);
-
-            if (ext_dir_on_ylo) {
-                yflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j-1, k, prim_index)
-                                                 + three * cell_prim(i, j  , k, prim_index)
-                                            - (one/three) * cell_prim(i, j+1, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else if (ext_dir_on_yhi) {
-                yflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j  , k, prim_index)
-                                                 - three * cell_prim(i, j-1, k, prim_index)
-                                            + (one/three) * cell_prim(i, j-2, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else {
-              yflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j-1, k, prim_index)) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            }
-        });
-        ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoFace  = myhalf * ( cell_data(i, j, k, Rho_comp) + cell_data(i, j, k-1, Rho_comp) );
-            Real rhoAlpha = rhoFace * d_alpha_eff[prim_index];
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-            bool ext_dir_on_zlo = ( ((bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_lo.z);
-            bool ext_dir_on_zhi = ( ((bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_hi.z+1);
-            bool SurfLayer_on_zlo = ( use_SurfLayer && k == dom_lo.z);
-
-            if (ext_dir_on_zlo) {
-                zflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j, k-1, prim_index)
-                                                 + three * cell_prim(i, j, k  , prim_index)
-                                            - (one/three) * cell_prim(i, j, k+1, prim_index) ) * dz_inv;
-            } else if (ext_dir_on_zhi) {
-                zflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j, k  , prim_index)
-                                                 - three * cell_prim(i, j, k-1, prim_index)
-                                            + (one/three) * cell_prim(i, j, k-2, prim_index) ) * dz_inv;
-            } else if (SurfLayer_on_zlo && (qty_index == RhoTheta_comp)) {
-                zflux(i,j,k) = hfx_z(i,j,0);
-            } else if (SurfLayer_on_zlo && (qty_index == RhoQ1_comp)) {
-                zflux(i,j,k) = qfx1_z(i,j,0);
-            } else {
-                zflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j, k-1, prim_index)) * dz_inv;
-            }
-
-            if (qty_index == RhoTheta_comp) {
-                if (!SurfLayer_on_zlo) {
-                    hfx_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ1_comp) {
-                if (!SurfLayer_on_zlo) {
-                    qfx1_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ2_comp) {
-                qfx2_z(i,j,k) = zflux(i,j,k);
-            }
-        });
-    // Constant rho*alpha & no LES/PBL model
-    } else {
-        ParallelFor(xbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoAlpha = d_alpha_eff[prim_index];
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_xlo = ( (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind && u(dom_lo.x,j,k) >= zero) );
-            ext_dir_on_xlo &= (i == dom_lo.x);
-
-            bool ext_dir_on_xhi = ( (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind && u(dom_hi.x+1,j,k) <= zero) );
-            ext_dir_on_xhi &= (i == dom_hi.x+1);
-
-            if (ext_dir_on_xlo) {
-                xflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i-1, j, k, prim_index)
-                                                 + three * cell_prim(i  , j, k, prim_index)
-                                            - (one/three) * cell_prim(i+1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else if (ext_dir_on_xhi) {
-                xflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i  , j, k, prim_index)
-                                                 - three * cell_prim(i-1, j, k, prim_index)
-                                            + (one/three) * cell_prim(i-2, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            } else {
-                xflux(i,j,k) = -rhoAlpha * ( cell_prim(i  , j, k, prim_index)
-                                           - cell_prim(i-1, j, k, prim_index) ) * dx_inv * mf_ux(i,j,0)/mf_uy(i,j,0);
-            }
-        });
-        ParallelFor(ybx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoAlpha = d_alpha_eff[prim_index];
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-
-            bool ext_dir_on_ylo = ( (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind && v(i,dom_lo.y,k) >= zero) );
-            ext_dir_on_ylo &= (j == dom_lo.y);
-
-            bool ext_dir_on_yhi = ( (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir)      ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
-                                    (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind && v(i,dom_hi.y+1,k) <= zero) );
-            ext_dir_on_yhi &= (j == dom_hi.y+1);
-
-            if (ext_dir_on_ylo) {
-                yflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j-1, k, prim_index)
-                                                 + three * cell_prim(i, j  , k, prim_index)
-                                            - (one/three) * cell_prim(i, j+1, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else if (ext_dir_on_yhi) {
-                yflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j  , k, prim_index)
-                                                 - three * cell_prim(i, j-1, k, prim_index)
-                                            + (one/three) * cell_prim(i, j-2, k, prim_index) ) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            } else {
-              yflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j-1, k, prim_index)) * dy_inv * mf_vy(i,j,0)/mf_vx(i,j,0);
-            }
-        });
-        ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            const int prim_index = qty_index - 1;
-
-            Real rhoAlpha = d_alpha_eff[prim_index];
-
-            int bc_comp = (qty_index >= RhoScalar_comp && qty_index < RhoScalar_comp+NSCALARS) ?
-                           BCVars::RhoScalar_bc_comp : qty_index;
-            if (bc_comp > BCVars::RhoScalar_bc_comp) bc_comp -= (NSCALARS-1);
-            bool ext_dir_on_zlo = ( ((bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_lo.z);
-            bool ext_dir_on_zhi = ( ((bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir) ||
-                                     (bc_ptr[bc_comp].hi(2) == ERFBCType::ext_dir_prim))
-                                    && k == dom_hi.z+1);
-            bool SurfLayer_on_zlo = ( use_SurfLayer && k == dom_lo.z);
-
-            if (ext_dir_on_zlo) {
-                zflux(i,j,k) = -rhoAlpha * ( -(Real(8.)/three) * cell_prim(i, j, k-1, prim_index)
-                                                 + three * cell_prim(i, j, k  , prim_index)
-                                            - (one/three) * cell_prim(i, j, k+1, prim_index) ) * dz_inv;
-            } else if (ext_dir_on_zhi) {
-                zflux(i,j,k) = -rhoAlpha * (  (Real(8.)/three) * cell_prim(i, j, k  , prim_index)
-                                                 - three * cell_prim(i, j, k-1, prim_index)
-                                            + (one/three) * cell_prim(i, j, k-2, prim_index) ) * dz_inv;
-            } else if (SurfLayer_on_zlo && (qty_index == RhoTheta_comp)) {
-                zflux(i,j,k) = hfx_z(i,j,0);
-            } else if (SurfLayer_on_zlo && (qty_index == RhoQ1_comp)) {
-                zflux(i,j,k) = qfx1_z(i,j,0);
-            } else {
-                zflux(i,j,k) = -rhoAlpha * (cell_prim(i, j, k, prim_index) - cell_prim(i, j, k-1, prim_index)) * dz_inv;
-            }
-
-            if (qty_index == RhoTheta_comp) {
-                if (!SurfLayer_on_zlo) {
-                    hfx_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ1_comp) {
-                if (!SurfLayer_on_zlo) {
-                    qfx1_z(i,j,k) = zflux(i,j,k) * explicit_fac;
-                }
-            } else  if (qty_index == RhoQ2_comp) {
-                qfx2_z(i,j,k) = zflux(i,j,k);
-            }
-        });
-    }
-
-    // This allows us to do semi-implicit discretization of the vertical diffusive terms
-    if (qty_index == RhoTheta_comp ||
-        qty_index == RhoQ1_comp) {
-        ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            zflux(i,j,k) *= explicit_fac;
-        });
-    }
-
-    // Use fluxes to compute RHS
-    ParallelFor(bx,[=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-    {
-        Real mfsq = mf_mx(i,j,0) * mf_my(i,j,0);
-        cell_rhs(i,j,k,qty_index) -= (xflux(i+1,j  ,k  ) - xflux(i, j, k)) * dx_inv * mfsq  // Diffusive flux in x-dir
-                                    +(yflux(i  ,j+1,k  ) - yflux(i, j, k)) * dy_inv * mfsq  // Diffusive flux in y-dir
-                                    +(zflux(i  ,j  ,k+1) - zflux(i, j, k)) * dz_inv;        // Diffusive flux in z-dir
-    });
+        }
+        const bool use_cg =
+            (native_policy.is_theta && turbChoice.uses_theta_countergradient()) ||
+            (native_policy.is_q1 && turbChoice.uses_moisture_countergradient());
+        if (use_cg) {
+            const int eddy_cg_comp = native_policy.is_theta ? EddyDiff::HGAMT_v : EddyDiff::HGAMQ_v;
+            AddScalarCountergradientVerticalFlux(
+                zbx, domain, field, flux_policy, eddy_cg_comp, wall_face33);
+        }
+        ApplyScalarDiffusionFluxDivergence_N(
+            bx, xflux, yflux, zflux, field.flux_comp, cell_rhs, field.rhs_comp,
+            cellSizeInv, mf_mx, mf_my);
+        if (reflux_flx) {
+            AddScalarDiffusionRefluxFluxes_N(
+                bx, xflux, yflux, zflux, field.flux_comp, *reflux_flx, field.rhs_comp, mf_mx, mf_my);
+        }
     } // n
-
-#include "ERF_AddTKESources.H"
-#include "ERF_AddQKESources.H"
 }

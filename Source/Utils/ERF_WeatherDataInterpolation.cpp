@@ -11,23 +11,24 @@
 #include "ERF.H"
 #include "ERF_ReadCustomBinaryIC.H"
 #include "ERF_Interpolation_Bilinear.H"
+#include "ERF_CustomBinaryFiles.H"
 
 using namespace amrex;
 namespace fs = std::filesystem;
 
 enum class MultiFabType { CC, NC };
 
-void PlotMultiFab(const MultiFab& mf,
-                  const Geometry& geom_mf,
-                  const std::string plotfilename,
-                  MultiFabType mftype)
+void PlotMultiFab (const MultiFab& mf,
+                   const Geometry& geom_mf,
+                   const std::string plotfilename,
+                   MultiFabType mftype)
 {
 
     Vector<std::string> varnames = {
     "rho", "uvel", "vvel", "wvel", "theta", "qv", "qc", "qr", "latitude", "longitude"
     }; // Customize variable names
 
-    const Real time = zero;
+    const double time = 0.0;
 
 
     // Assume weather_mf is nodal in all directions
@@ -60,11 +61,51 @@ void PlotMultiFab(const MultiFab& mf,
     }
 }
 
+/**
+ * Fill forecast state MultiFabs by interpolating from binary forecast files.
+ *
+ * @param[in] lev Level index.
+ * @param[in] filename Path to the binary forecast data file.
+ * @param[in] a_z_phys_nd Nodal physical height field.
+ * @param[out] forecast_state MultiFabs to be filled with interpolated forecast data.
+ */
 void
-ERF::FillForecastStateMultiFabs(const int lev,
-                                const std::string& filename,
-                                const std::unique_ptr<MultiFab>& a_z_phys_nd,
-                                Vector<Vector<MultiFab>>& forecast_state)
+ERF::FillForecastStateMultiFabs (const int lev,
+                                 const std::string& filename,
+                                 const std::unique_ptr<MultiFab>& a_z_phys_nd,
+                                 Vector<Vector<MultiFab>>& forecast_state)
+{
+    FillFromCustomBinaryFile(lev, filename, a_z_phys_nd,
+                             forecast_state[lev][Vars::cons], forecast_state[lev][Vars::xvel],
+                             forecast_state[lev][Vars::yvel], forecast_state[lev][Vars::zvel],
+                             forecast_state[lev][4]);
+}
+
+/**
+ * Interpolate the fields of a custom binary file (see ReadCustomBinaryIC) to the mesh of
+ * level lev: the density, rho theta and the moisture the moisture model carries at the cell
+ * centers (valid and ghost cells), the velocities on the faces, and the latitude and
+ * longitude.  The other components of cons are zero.  Used for the initial state of a
+ * CustomBinary run and for the lateral-forcing data.
+ *
+ * @param[in]  lev         Level index.
+ * @param[in]  filename    Path to the binary data file.
+ * @param[in]  a_z_phys_nd Nodal physical height field of level lev (or null on a flat mesh).
+ * @param[out] erf_mf_cons   cell-centered state, on the grids of a_z_phys_nd
+ * @param[out] erf_mf_xvel   x-velocity on the x-faces
+ * @param[out] erf_mf_yvel   y-velocity on the y-faces
+ * @param[out] erf_mf_zvel   z-velocity on the z-faces
+ * @param[out] erf_mf_latlon latitude and longitude [degrees] at the cell centers
+ */
+void
+ERF::FillFromCustomBinaryFile (const int lev,
+                               const std::string& filename,
+                               const std::unique_ptr<MultiFab>& a_z_phys_nd,
+                               MultiFab& erf_mf_cons,
+                               MultiFab& erf_mf_xvel,
+                               MultiFab& erf_mf_yvel,
+                               MultiFab& erf_mf_zvel,
+                               MultiFab& erf_mf_latlon)
 {
 
     Vector<Real> latvec_h, lonvec_h, xvec_h, yvec_h, zvec_h;
@@ -102,9 +143,9 @@ ERF::FillForecastStateMultiFabs(const int lev,
     }
 
 
-    int nx = xvec_h.size();
-    int ny = yvec_h.size();
-    int nz = zvec_h.size();
+    int nx = static_cast<int>(xvec_h.size());
+    int ny = static_cast<int>(yvec_h.size());
+    int nz = static_cast<int>(zvec_h.size());
 
     amrex::Real dxvec = (xvec_h[nx-1]-xvec_h[0])/(nx-1);
     amrex::Real dyvec = (yvec_h[ny-1]-yvec_h[0])/(ny-1);
@@ -145,17 +186,28 @@ ERF::FillForecastStateMultiFabs(const int lev,
     Real* qc_d_ptr = qc_d.data();
     Real* qr_d_ptr = qr_d.data();
 
-    MultiFab& erf_mf_cons   = forecast_state[lev][Vars::cons];
-    MultiFab& erf_mf_xvel   = forecast_state[lev][Vars::xvel];
-    MultiFab& erf_mf_yvel   = forecast_state[lev][Vars::yvel];
-    MultiFab& erf_mf_zvel   = forecast_state[lev][Vars::zvel];
-    MultiFab& erf_mf_latlon = forecast_state[lev][4];
-
     erf_mf_cons.setVal(0.0);
     erf_mf_xvel.setVal(0.0);
     erf_mf_yvel.setVal(0.0);
     erf_mf_zvel.setVal(0.0);
     erf_mf_latlon.setVal(0.0);
+
+    // a_z_phys_nd must live on the SAME BoxArray/DistributionMap as the forecast state:
+    // fabPtr(mfi) resolves by local index, so a stale (pre-regrid) z_phys_nd silently
+    // returns the wrong FAB rather than failing.
+    if (a_z_phys_nd) {
+        AMREX_ALWAYS_ASSERT(amrex::BoxArray(a_z_phys_nd->boxArray()).convert(amrex::IndexType::TheCellType())
+                            == erf_mf_cons.boxArray());
+
+        AMREX_ALWAYS_ASSERT(a_z_phys_nd->DistributionMap() ==
+                            erf_mf_cons.DistributionMap());
+    }
+
+    // Conserved-state slots for the forecast moisture; a slot the moisture model does
+    //    not carry is negative and is left at zero
+    const int qv_comp = solverChoice.moisture_indices.qv;
+    const int qc_comp = solverChoice.moisture_indices.qc;
+    const int qr_comp = solverChoice.moisture_indices.qr;
 
     // Interpolate the data on to the ERF mesh
 
@@ -182,8 +234,15 @@ ERF::FillForecastStateMultiFabs(const int lev,
             // Geometry (note we must include these here to get the data on device)
             const Real x        = prob_lo[0] + (i + myhalf) * dx[0];
             const Real y        = prob_lo[1] + (j + myhalf) * dx[1];
-            //const Real z        = prob_lo[2] + (k + myhalf) * dx[2];
-            const Real z = (z_arr(i,j,k) + z_arr(i,j,k+1))/two;
+            // Height of the cell center from z_phys_nd -- the average of its eight corner
+            //    nodes, taken in pairs so that a flat column gives back its height exactly --
+            //    or the flat-mesh height if there is no z_phys_nd
+            const Real z = (z_arr) ?
+                myhalf * ( myhalf * ( myhalf * (z_arr(i,j  ,k  ) + z_arr(i+1,j  ,k  ))
+                                    + myhalf * (z_arr(i,j+1,k  ) + z_arr(i+1,j+1,k  )) )
+                         + myhalf * ( myhalf * (z_arr(i,j  ,k+1) + z_arr(i+1,j  ,k+1))
+                                    + myhalf * (z_arr(i,j+1,k+1) + z_arr(i+1,j+1,k+1)) ) )
+                : prob_lo[2] + (k + myhalf) * dx[2];
 
             // First interpolate where the weather data is available from
             Real tmp_rho, tmp_theta, tmp_qv, tmp_qc, tmp_qr, tmp_lat, tmp_lon;
@@ -229,7 +288,11 @@ ERF::FillForecastStateMultiFabs(const int lev,
                                    x, y, zero,
                                    lonvec_d_ptr, tmp_lon);
 
-            fine_cons_arr(i,j,k,Rho_comp) = tmp_rho;
+            fine_cons_arr(i,j,k,Rho_comp)      = tmp_rho;
+            fine_cons_arr(i,j,k,RhoTheta_comp) = tmp_rho * tmp_theta;
+            if (qv_comp >= 0) { fine_cons_arr(i,j,k,qv_comp) = tmp_rho * tmp_qv; }
+            if (qc_comp >= 0) { fine_cons_arr(i,j,k,qc_comp) = tmp_rho * tmp_qc; }
+            if (qr_comp >= 0) { fine_cons_arr(i,j,k,qr_comp) = tmp_rho * tmp_qr; }
             fine_latlon_arr(i,j,k,0) = tmp_lat;
             fine_latlon_arr(i,j,k,1) = tmp_lon;
         });
@@ -239,8 +302,11 @@ ERF::FillForecastStateMultiFabs(const int lev,
              // Physical location of the fine node
             Real x = prob_lo_erf[0] + i       * dx_erf[0];
             Real y = prob_lo_erf[1] + (j+myhalf) * dx_erf[1];
-            //Real z = prob_lo_erf[2] + (k+myhalf) * dx_erf[2];
-            const Real z = (z_arr(i,j,k) + z_arr(i,j,k+1))/two;
+            // Height of the x-face center: the average of nodes (i, j..j+1, k..k+1)
+            const Real z = (z_arr) ?
+                myhalf * ( myhalf * (z_arr(i,j,k  ) + z_arr(i,j+1,k  ))
+                         + myhalf * (z_arr(i,j,k+1) + z_arr(i,j+1,k+1)) )
+                : prob_lo_erf[2] + (k+myhalf) * dx_erf[2];
 
             Real tmp_uvel;
             bilinear_interpolation(xvec_d_ptr, yvec_d_ptr, zvec_d_ptr,
@@ -255,8 +321,11 @@ ERF::FillForecastStateMultiFabs(const int lev,
              // Physical location of the fine node
             Real x = prob_lo_erf[0] + (i+myhalf) * dx_erf[0];
             Real y = prob_lo_erf[1] + j       * dx_erf[1];
-            //Real z = prob_lo_erf[2] + (k+myhalf) * dx_erf[2];
-            const Real z = (z_arr(i,j,k) + z_arr(i,j,k+1))/two;
+            // Height of the y-face center: the average of nodes (i..i+1, j, k..k+1)
+            const Real z = (z_arr) ?
+                myhalf * ( myhalf * (z_arr(i,j,k  ) + z_arr(i+1,j,k  ))
+                         + myhalf * (z_arr(i,j,k+1) + z_arr(i+1,j,k+1)) )
+                : prob_lo_erf[2] + (k+myhalf) * dx_erf[2];
 
             Real tmp_vvel;
             bilinear_interpolation(xvec_d_ptr, yvec_d_ptr, zvec_d_ptr,
@@ -271,8 +340,11 @@ ERF::FillForecastStateMultiFabs(const int lev,
              // Physical location of the fine node
             Real x = prob_lo_erf[0] + (i+myhalf) * dx_erf[0];
             Real y = prob_lo_erf[1] + (j+myhalf) * dx_erf[1];
-            Real z = prob_lo_erf[2] + k       * dx_erf[2];
-            //const Real z = (z_arr(i,j,k) + z_arr(i,j,k+1))/two;
+            // Physical height of the w face: average of its four surrounding nodes,
+            // or the flat-mesh face height if there is no z_phys_nd
+            const Real z = (z_arr) ? fourth * ( z_arr(i,j  ,k) + z_arr(i+1,j  ,k)
+                                              + z_arr(i,j+1,k) + z_arr(i+1,j+1,k) )
+                                   : prob_lo_erf[2] + k * dx_erf[2];
 
             Real tmp_wvel;
             bilinear_interpolation(xvec_d_ptr, yvec_d_ptr, zvec_d_ptr,
@@ -297,7 +369,7 @@ ERF::FillForecastStateMultiFabs(const int lev,
     "rho", "rhotheta", "rhoqv", "rhoqc", "rhoqr", "xvel", "yvel", "zvel", "latitude", "longitude"
     }; // Customize variable names
 
-    const Real time = zero;
+    const double time = 0.0;
 
     std::string pltname = "plt_interp";
 
@@ -343,19 +415,27 @@ ERF::FillForecastStateMultiFabs(const int lev,
         );*/
 }
 
+/**
+ * Interpolate weather forecast data onto the simulation mesh.
+ *
+ * @param[in] lev Level index.
+ * @param[in] time Current simulation time.
+ * @param[in] a_z_phys_nd Nodal physical height fields across all levels.
+ * @param[in] regrid_forces_file_read Flag to force reading of forecast files during regridding.
+ */
 void
-ERF::WeatherDataInterpolation(const int lev,
-                              const Real time,
-                              amrex::Vector<std::unique_ptr<amrex::MultiFab>>& a_z_phys_nd,
-                              bool regrid_forces_file_read)
+ERF::WeatherDataInterpolation (const int lev,
+                               const double time,
+                               amrex::Vector<std::unique_ptr<amrex::MultiFab>>& a_z_phys_nd,
+                               bool regrid_forces_file_read)
 {
 
-    static amrex::Vector<Real> next_read_forecast_time;
-    static amrex::Vector<Real> last_read_forecast_time;
+    static amrex::Vector<double> next_read_forecast_time;
+    static amrex::Vector<double> last_read_forecast_time;
 
-    const int nlevs = a_z_phys_nd.size();
+    const int nlevs = static_cast<int>(a_z_phys_nd.size());
 
-    Real hindcast_data_interval = solverChoice.hindcast_data_interval_in_hrs*Real(3600.0);
+    Real custom_binary_data_interval = solverChoice.custom_binary_data_interval_in_hrs*Real(3600.0);
 
     // Initialize static vectors once
     if (next_read_forecast_time.empty()) {
@@ -365,8 +445,8 @@ ERF::WeatherDataInterpolation(const int lev,
     }
 
     if (next_read_forecast_time[lev] < zero) {
-        int next_multiple = static_cast<int>(time / hindcast_data_interval);
-        next_read_forecast_time[lev] = next_multiple * hindcast_data_interval;
+        int next_multiple = static_cast<int>(time / custom_binary_data_interval);
+        next_read_forecast_time[lev] = next_multiple * custom_binary_data_interval;
         last_read_forecast_time[lev] = next_read_forecast_time[lev];
     }
 
@@ -374,34 +454,17 @@ ERF::WeatherDataInterpolation(const int lev,
 
         Print() << "Data reading happening at level " << lev << std::endl;
 
-        std::string folder = solverChoice.hindcast_boundary_data_dir;
+        std::string folder = solverChoice.custom_binary_boundary_data_dir;
 
-        // Check if folder exists and is a directory
-        if (!fs::exists(folder) || !fs::is_directory(folder)) {
-            throw std::runtime_error("Error: Folder '" + folder + "' does not exist or is not a directory.");
-        }
-
-        std::vector<std::string> bin_files;
-
-        for (const auto& entry : fs::directory_iterator(folder)) {
-            if (!entry.is_regular_file()) continue;
-
-            std::string fname = entry.path().filename().string();
-            if (fname.size() >= 4 && fname.substr(fname.size() - 4) == ".bin") {
-                bin_files.push_back(entry.path().string());
-            }
-        }
-        std::sort(bin_files.begin(), bin_files.end());
-
-    // Check if no .bin files were found
-        if (bin_files.empty()) {
-            throw std::runtime_error("Error: No .bin files found in folder '" + folder + "'.");
-        }
+        // The files in time order, by name (see ERF_CustomBinaryFiles.H)
+        const std::vector<std::string> bin_files =
+            custom_binary_files::list_files(folder, solverChoice.custom_binary_data_interval_in_hrs,
+                                            "erf.custom_binary.boundary_data_dir");
 
         std::string filename1, filename2;
 
-        int idx1 = static_cast<int>(time / hindcast_data_interval);
-        int idx2 = static_cast<int>(time / hindcast_data_interval)+1;
+        int idx1 = static_cast<int>(time / custom_binary_data_interval);
+        int idx2 = static_cast<int>(time / custom_binary_data_interval)+1;
         Print() << "Reading weather data " << time << " " << idx1 << " " << idx2 <<" " << bin_files.size() << std::endl;
 
         if (idx2 >= static_cast<int>(bin_files.size())) {
@@ -418,13 +481,13 @@ ERF::WeatherDataInterpolation(const int lev,
         //CreateForecastStateMultiFabs(forecast_state_interp);
         if(!regrid_forces_file_read){
             last_read_forecast_time[lev] = next_read_forecast_time[lev];
-            next_read_forecast_time[lev] += hindcast_data_interval;
+            next_read_forecast_time[lev] += custom_binary_data_interval;
             Print() << "Next forecast time getting updated here " << std::endl;
         }
     }
 
-    Real prev_read_time = last_read_forecast_time[lev];
-    Real alpha1 = one - (time - prev_read_time)/hindcast_data_interval;
+    double prev_read_time = last_read_forecast_time[lev];
+    Real alpha1 = static_cast<Real>(1.0 - (time - prev_read_time)/custom_binary_data_interval);
     Real alpha2 = one - alpha1;
 
     amrex::Print()<< "The values of alpha1 and alpha2 are " << alpha1 << " "<< alpha2 <<std::endl;
@@ -433,7 +496,7 @@ ERF::WeatherDataInterpolation(const int lev,
     alpha2 < zero || alpha2 > one)
     {
         std::stringstream ss;
-        ss << "Interpolation weights for hindcast files are incorrect: "
+        ss << "Interpolation weights for custom binary files are incorrect: "
         << "alpha1 = " << alpha1 << ", alpha2 = " << alpha2;
        Abort(ss.str());
     }

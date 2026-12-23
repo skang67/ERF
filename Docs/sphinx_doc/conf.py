@@ -142,12 +142,11 @@ html_theme = 'sphinx_rtd_theme'
 # further.  For a list of options available for each theme, see the
 # documentation.
 #
-# html_theme_options = {}
+# The logo already spells out "ERF", so don't repeat the project name above it.
+html_theme_options = {'logo_only': True}
 
-# Add any paths that contain custom themes here, relative to this directory.
-# Add path to the RTD explicitly to robustify builds
-import sphinx_rtd_theme
-html_theme_path = [sphinx_rtd_theme.get_html_theme_path()]
+# sphinx_rtd_theme registers its own path since version 0.5; setting
+# html_theme_path from get_html_theme_path() is deprecated and unnecessary.
 
 # The name for this set of Sphinx documents.
 # "<project> v<release> documentation" by default.
@@ -161,7 +160,7 @@ html_theme_path = [sphinx_rtd_theme.get_html_theme_path()]
 # The name of an image file (relative to this directory) to place at the top
 # of the sidebar.
 #
-# html_logo = None
+html_logo = 'figures/ERF_logo.png'
 
 # The name of an image file (relative to this directory) to use as a favicon of
 # the docs.  This file should be a Windows icon file (.ico) being 16x16 or 32x32

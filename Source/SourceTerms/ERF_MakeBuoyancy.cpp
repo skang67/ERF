@@ -12,21 +12,25 @@
 using namespace amrex;
 
 /**
- * Function for computing the buoyancy term to be used in the evolution
- * equation for the z-component of momentum in the slow integrator.  There
- * are three options for how buoyancy is computed (two are the same in the absence of moisture).
+ * Compute the vertical perturbational gravitational force density [N/m^3]
+ * used by the dry-momentum equation. Compressible selector values 1--4
+ * select density, temperature (2 and 3 are identical), or potential-
+ * temperature formulations. Anelastic flow dispatches to its active dry
+ * or moist kernel independently of the stored selector. Pseudo-incompressible
+ * flow evolves the density and always uses selector 1, the density departure.
  *
+ * @param[in]  lev           level
  * @param[in]  S_data        current solution
  * @param[in]  S_prim        primitive variables (i.e. conserved variables divided by density)
+ * @param[in]  qt            total water in the state
  * @param[out] buoyancy      buoyancy term computed here
- * @param[in]  qmoist        moisture variables (in order: qv, qc, qi, ...)
- * @param[in]  qv_d          lateral average of cloud vapor
- * @param[in]  qc_d          lateral average of cloud vapor
- * @param[in]  qd_d          lateral average of cloud vapor
  * @param[in]  geom          Container for geometric information
  * @param[in]  solverChoice  Container for solver parameters
- * @param[in]  r0            Reference (hydrostatically stratified) density
+ * @param[in]  base_state    base state
  * @param[in]  n_qstate      Number of moist variables used by the current model
+ * @param[in]  ebfact        Container of EB information
+ * @param[in]  anelastic     Are we solving the anelastic equations (1 if yes, 0 if no; a pseudo-incompressible
+ *                           level passes 0 and uses the density departure, buoyancy_type 1)
  */
 
 void make_buoyancy (int lev,
@@ -49,9 +53,6 @@ void make_buoyancy (int lev,
     const int klo = geom.Domain().smallEnd()[2];
     const int khi = geom.Domain().bigEnd()[2] + 1;
 
-    Real rd_over_cp = solverChoice.rdOcp;
-    //Real rv_over_rd = R_v/R_d;
-
     MultiFab r0 (base_state, make_alias, BaseState::r0_comp , 1);
     MultiFab p0 (base_state, make_alias, BaseState::p0_comp , 1);
     MultiFab th0(base_state, make_alias, BaseState::th0_comp, 1);
@@ -64,9 +65,12 @@ void make_buoyancy (int lev,
     {
         Box tbz = mfi.tilebox();
 
-        // We don't compute a source term for z-momentum on the bottom or top boundary
-        if (tbz.smallEnd(2) == klo) tbz.growLo(2,-1);
-        if (tbz.bigEnd(2)   == khi) tbz.growHi(2,-1);
+        // We don't compute a source term for z-momentum on the bottom or top boundary unless
+        // the dycore treats z as periodic
+        if (!solverChoice.dycore_periodic_z(geom.isPeriodic(2), lev)) {
+            if (tbz.smallEnd(2) == klo) tbz.growLo(2,-1);
+            if (tbz.bigEnd(2)   == khi) tbz.growHi(2,-1);
+        }
 
         const Array4<const Real> & cell_data  = S_data[IntVars::cons].array(mfi);
         const Array4<const Real> & cell_prim  = S_prim.array(mfi);
@@ -89,7 +93,7 @@ void make_buoyancy (int lev,
                 ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
                     //
-                    // Return -rho0 g (thetaprime / theta0)
+                    // Return the dry anelastic potential-temperature force density.
                     //
                     buoyancy_fab(i, j, k) = buoyancy_dry_anelastic(i,j,k,grav_gpu[2],
                                                                    r0_arr,th0_arr,cell_data);
@@ -103,13 +107,7 @@ void make_buoyancy (int lev,
                 ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
                     //
-                    // Return -rho0 g (thetaprime / theta0)
-                    //
-                    //buoyancy_fab(i, j, k) = buoyancy_moist_anelastic(i,j,k,grav_gpu[2],rv_over_rd,
-                    //                                                 r0_arr,th0_arr,qv0_arr,cell_data,qt_arr);
-
-                    // NOTE: Using the type 4, which we formally derived.
-                    //       The above has errors and needs rederiving.
+                    // Use the active moist potential-temperature force density.
                     buoyancy_fab(i, j, k) = buoyancy_moist_Thpert(i,j,k,n_qstate,grav_gpu[2],
                                                                   r0_arr,th0_arr,qv0_arr,cell_prim,qt_arr);
                 });
@@ -124,20 +122,21 @@ void make_buoyancy (int lev,
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                     {
                         //
-                        // Return -rho0 g (thetaprime / theta0)
+                        // Exact density-perturbation force density.
                         //
                         buoyancy_fab(i, j, k) = buoyancy_rhopert(i,j,k,grav_gpu[2],
-                                                                 r0_arr,cell_data,qt_arr);
+                                                                 r0_arr,qv0_arr,cell_data,qt_arr);
                     });
                 }
                 else if (solverChoice.buoyancy_type[lev] == 2 || solverChoice.buoyancy_type[lev] == 3)
                 {
+                    // Legacy selectors 2 and 3 intentionally share this approximation.
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                     {
                         //
-                        // Return -rho0 g (Tprime / T0)
+                        // Approximate temperature-perturbation force density.
                         //
-                        buoyancy_fab(i, j, k) = buoyancy_dry_Tpert(i,j,k,grav_gpu[2],rd_over_cp,
+                        buoyancy_fab(i, j, k) = buoyancy_dry_Tpert(i,j,k,grav_gpu[2],
                                                                    r0_arr,p0_arr,th0_arr,cell_data);
                     });
                 }
@@ -146,10 +145,10 @@ void make_buoyancy (int lev,
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                     {
                         //
-                        // Return -rho0 g (Theta_prime / Theta_0)
+                        // Approximate potential-temperature force density.
                         //
                         buoyancy_fab(i, j, k) = buoyancy_dry_Thpert(i,j,k,grav_gpu[2],
-                                                                    r0_arr,th0_arr,cell_data);
+                                                                    r0_arr,th0_arr,cell_prim);
                     });
                 } // buoyancy_type for dry compressible
             }
@@ -160,8 +159,8 @@ void make_buoyancy (int lev,
                 // ******************************************************************************************
 
                 if ( (solverChoice.moisture_type == MoistureType::Kessler_NoRain) ||
-                    (solverChoice.moisture_type == MoistureType::SAM)            ||
-                    (solverChoice.moisture_type == MoistureType::SAM_NoPrecip_NoIce) )
+                     (solverChoice.moisture_type == MoistureType::SAM)            ||
+                     (solverChoice.moisture_type == MoistureType::SAM_NoPrecip_NoIce) )
                 {
                     AMREX_ALWAYS_ASSERT(solverChoice.buoyancy_type[lev] == 1);
                 }
@@ -171,15 +170,15 @@ void make_buoyancy (int lev,
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                     {
                         buoyancy_fab(i, j, k) = buoyancy_rhopert(i,j,k,grav_gpu[2],
-                                                                 r0_arr,cell_data,qt_arr);
+                                                                 r0_arr,qv0_arr,cell_data,qt_arr);
                     });
                 }
                 else if (solverChoice.buoyancy_type[lev] == 2 || solverChoice.buoyancy_type[lev] == 3)
                 {
-
+                    // Legacy selectors 2 and 3 intentionally share this approximation.
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                     {
-                        buoyancy_fab(i, j, k) = buoyancy_moist_Tpert(i,j,k,n_qstate,grav_gpu[2],rd_over_cp,
+                        buoyancy_fab(i, j, k) = buoyancy_moist_Tpert(i,j,k,n_qstate,grav_gpu[2],
                                                                      r0_arr,th0_arr,qv0_arr,p0_arr,
                                                                      cell_prim,cell_data,qt_arr);
                     });
@@ -230,7 +229,7 @@ void make_buoyancy (int lev,
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                     {
                         buoyancy_fab(i, j, k) = buoyancy_rhopert_eb(i,j,k,grav_gpu[2],
-                                                                    r0_arr,cell_data,qt_arr,cellflg);
+                                                                    r0_arr,qv0_arr,cell_data,qt_arr,cellflg);
                     });
                 }
             }
