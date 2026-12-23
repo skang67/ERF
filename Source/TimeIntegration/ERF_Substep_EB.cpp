@@ -26,7 +26,10 @@ Real eb_face_avg (Real phi_lo, Real phi_hi, Real alpha_lo, Real alpha_hi) noexce
  * The bottom face of a column (cell below covered) has zero area, so it is an identity row in
  * the solve and its W'' is evaluated explicitly afterwards.
  *
- * NOTE: state redistribution is not applied yet.
+ * State redistribution (SRD) is applied to the horizontal flux divergence R^xy of rho'' and
+ * Theta'' before the solve, with the perturbation at the start of the substep as the reference
+ * state, and the same redistributed R^xy is used in the solve and in the update. The slow RHS is
+ * redistributed once per stage by the caller; the vertical (implicit) terms are not redistributed.
  *
  * @param[in   ]  step  which fast time step within each Runge-Kutta step
  * @param[in   ]  nrk   which Runge-Kutta step
@@ -63,6 +66,7 @@ Real eb_face_avg (Real phi_lo, Real phi_hi, Real alpha_lo, Real alpha_hi) noexce
  * @param[in   ]  l_damp_coef Rayleigh damping coefficient
  * @param[inout]  cf_fluxes coarse/fine face fluxes: recorded here on a coarse level, imposed on a fine one
  * @param[in   ]  lateral_walls whether the xlo, xhi, ylo and yhi faces are walls (zero normal velocity)
+ * @param[in   ]  bcrec_d boundary conditions of the cell-centered state (device), for the SRD slopes
  * @param[in   ]  ebfact EB factories (cell-centered and staggered)
  */
 void erf_substep_EB (int step, int nrk,
@@ -98,6 +102,7 @@ void erf_substep_EB (int step, int nrk,
                      const Real l_damp_coef,
                      const CFFaceFluxes& cf_fluxes,
                      const GpuArray<bool,4>& lateral_walls,
+                     const BCRec* bcrec_d,
                      const eb_& ebfact)
 {
     //
@@ -159,7 +164,8 @@ void erf_substep_EB (int step, int nrk,
     // 3 ghost cells for the one-sided horizontal pressure gradient next to covered cells (reaches i-3)
     MultiFab extrap(S_data[IntVars::cons].boxArray(),S_data[IntVars::cons].DistributionMap(),1,3);
     extrap.setVal(zero);
-    MultiFab temp_rhs(S_stage_data[IntVars::zmom].boxArray(),S_stage_data[IntVars::zmom].DistributionMap(),2,0);
+    // R^xy of rho'' and Theta'', redistributed (cell-centered; Rho_comp and RhoTheta_comp)
+    MultiFab temp_rhs(ba, dm, 2, 0);
     MultiFab temp_cur_xmom(S_stage_data[IntVars::xmom].boxArray(),S_stage_data[IntVars::xmom].DistributionMap(),1,0);
     MultiFab temp_cur_ymom(S_stage_data[IntVars::ymom].boxArray(),S_stage_data[IntVars::ymom].DistributionMap(),1,0);
 
@@ -440,6 +446,120 @@ void erf_substep_EB (int step, int nrk,
     } //mfi
 
     // *************************************************************************
+    // Horizontal flux divergence R^xy of rho'' and Theta'' (cut-cell form), and its
+    // state redistribution
+    //
+    //   Rtilde^xy = - ( SRD( phi'' - dtau R^xy ) - phi'' ) / dtau,   phi'' = phi^prev - phi^t
+    //
+    // so that phi'' - dtau Rtilde^xy is the redistributed state. It is computed for all grids
+    // before the solve, since SRD couples a small cell to its neighbors across tiles.
+    // *************************************************************************
+    {
+    BL_PROFILE("substep_EB_Rxy_srd");
+
+    // -R^xy (the rate redistributed) and the reference state, with the ghost cells SRD reads
+    const int ng_srd = 3;
+    MultiFab neg_Rxy (ba, dm, 2, ng_srd);
+    MultiFab pert_ref(ba, dm, 2, ng_srd);
+    neg_Rxy.setVal(zero);
+
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for ( MFIter mfi(S_stage_data[IntVars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
+    {
+        Box bx = mfi.tilebox();
+
+        const Array4<const Real>& stage_xmom = S_stage_data[IntVars::xmom].const_array(mfi);
+        const Array4<const Real>& stage_ymom = S_stage_data[IntVars::ymom].const_array(mfi);
+        const Array4<const Real>& prim       = S_stage_prim.const_array(mfi);
+        const Array4<const Real>& prev_cons  = S_prev[IntVars::cons].const_array(mfi);
+        const Array4<const Real>& stage_cons = S_stage_data[IntVars::cons].const_array(mfi);
+
+        const Array4<const Real>& temp_cur_xmom_arr = temp_cur_xmom.const_array(mfi);
+        const Array4<const Real>& temp_cur_ymom_arr = temp_cur_ymom.const_array(mfi);
+
+        const Array4<const Real>& mf_mx = mapfac[MapFacType::m_x]->const_array(mfi);
+        const Array4<const Real>& mf_my = mapfac[MapFacType::m_y]->const_array(mfi);
+        const Array4<const Real>& mf_uy = mapfac[MapFacType::u_y]->const_array(mfi);
+        const Array4<const Real>& mf_vx = mapfac[MapFacType::v_x]->const_array(mfi);
+
+        EBCellFlagFab const& flag_c_fab = (ebfact.get_const_factory())->getMultiEBCellFlagFab()[mfi];
+        bool l_singlevalued = (flag_c_fab.getType(bx) == FabType::singlevalued);
+        const Array4<const EBCellFlag> flag_c = flag_c_fab.const_array();
+        const Array4<const Real> apx_c = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[0]->const_array(mfi) : Array4<const Real>{};
+        const Array4<const Real> apy_c = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[1]->const_array(mfi) : Array4<const Real>{};
+        const Array4<const Real> vfrac_c = (ebfact.get_const_factory())->getVolFrac().const_array(mfi);
+
+        const Array4<Real>& mRxy = neg_Rxy.array(mfi);
+        const Array4<Real>& ref  = pert_ref.array(mfi);
+
+        // Reference state phi'' at the start of the substep; the ghost cells inside the domain
+        // are replaced by FillBoundary below
+        ParallelFor(mfi.growntilebox(ng_srd), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            if (flag_c(i,j,k).isCovered()) {
+                ref(i,j,k,Rho_comp)      = zero;
+                ref(i,j,k,RhoTheta_comp) = zero;
+            } else {
+                ref(i,j,k,Rho_comp)      = prev_cons(i,j,k,Rho_comp)      - stage_cons(i,j,k,Rho_comp);
+                ref(i,j,k,RhoTheta_comp) = prev_cons(i,j,k,RhoTheta_comp) - stage_cons(i,j,k,RhoTheta_comp);
+            }
+        });
+
+        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            if (flag_c(i,j,k).isCovered()) { return; }
+
+            Real xflux_lo = (temp_cur_xmom_arr(i  ,j,k) - stage_xmom(i  ,j,k)) / mf_uy(i  ,j,0);
+            Real xflux_hi = (temp_cur_xmom_arr(i+1,j,k) - stage_xmom(i+1,j,k)) / mf_uy(i+1,j,0);
+            Real yflux_lo = (temp_cur_ymom_arr(i,j  ,k) - stage_ymom(i,j  ,k)) / mf_vx(i,j  ,0);
+            Real yflux_hi = (temp_cur_ymom_arr(i,j+1,k) - stage_ymom(i,j+1,k)) / mf_vx(i,j+1,0);
+
+            Real mfsq = mf_mx(i,j,0) * mf_my(i,j,0);
+
+            Real apx_hi = l_singlevalued ? apx_c(i+1,j,k) : one;
+            Real apx_lo = l_singlevalued ? apx_c(i  ,j,k) : one;
+            Real apy_hi = l_singlevalued ? apy_c(i,j+1,k) : one;
+            Real apy_lo = l_singlevalued ? apy_c(i,j  ,k) : one;
+
+            Real theta_t_x_hi = eb_face_avg(prim(i,j,k,0), prim(i+1,j,k,0), vfrac_c(i,j,k), vfrac_c(i+1,j,k));
+            Real theta_t_x_lo = eb_face_avg(prim(i,j,k,0), prim(i-1,j,k,0), vfrac_c(i,j,k), vfrac_c(i-1,j,k));
+            Real theta_t_y_hi = eb_face_avg(prim(i,j,k,0), prim(i,j+1,k,0), vfrac_c(i,j,k), vfrac_c(i,j+1,k));
+            Real theta_t_y_lo = eb_face_avg(prim(i,j,k,0), prim(i,j-1,k,0), vfrac_c(i,j,k), vfrac_c(i,j-1,k));
+
+            Real Rxy_rho = ( ( apx_hi * xflux_hi - apx_lo * xflux_lo ) * dxi * mfsq
+                           + ( apy_hi * yflux_hi - apy_lo * yflux_lo ) * dyi * mfsq ) / vfrac_c(i,j,k);
+            Real Rxy_th  = ( ( apx_hi * xflux_hi * theta_t_x_hi - apx_lo * xflux_lo * theta_t_x_lo ) * dxi * mfsq
+                           + ( apy_hi * yflux_hi * theta_t_y_hi - apy_lo * yflux_lo * theta_t_y_lo ) * dyi * mfsq ) / vfrac_c(i,j,k);
+
+            mRxy(i,j,k,Rho_comp)      = -Rxy_rho;
+            mRxy(i,j,k,RhoTheta_comp) = -Rxy_th;
+        });
+    } // mfi
+
+    pert_ref.FillBoundary(geom.periodicity());
+
+    // temp_rhs := S_dtau[phi'', -R^xy] (redistribute_term fills the ghost cells of neg_Rxy, and
+    // copies the rate unchanged in grids without cut cells)
+    redistribute_term(2, geom, temp_rhs, neg_Rxy, pert_ref, *(ebfact.get_const_factory()), bcrec_d, dtau);
+
+    // Rtilde^xy = - S_dtau[phi'', -R^xy]; zero in covered cells, where SRD leaves a large value
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for ( MFIter mfi(temp_rhs,TilingIfNotGPU()); mfi.isValid(); ++mfi)
+    {
+        const Array4<const EBCellFlag> flag_c = (ebfact.get_const_factory())->getMultiEBCellFlagFab()[mfi].const_array();
+        const Array4<Real>& rhs = temp_rhs.array(mfi);
+        ParallelFor(mfi.tilebox(), 2, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+        {
+            rhs(i,j,k,n) = (flag_c(i,j,k).isCovered()) ? zero : -rhs(i,j,k,n);
+        });
+    }
+    }
+
+    // *************************************************************************
     // Main loop: vertical flux / tridiagonal solve / cons update
     // *************************************************************************
 #ifdef _OPENMP
@@ -488,8 +608,6 @@ void erf_substep_EB (int step, int nrk,
         EBCellFlagFab const& flag_c_fab = (ebfact.get_const_factory())->getMultiEBCellFlagFab()[mfi];
         bool l_singlevalued = (flag_c_fab.getType(bx) == FabType::singlevalued);
         const Array4<const EBCellFlag> flag_c = flag_c_fab.const_array();
-        const Array4<const Real> apx_c = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[0]->const_array(mfi) : Array4<const Real>{};
-        const Array4<const Real> apy_c = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[1]->const_array(mfi) : Array4<const Real>{};
         const Array4<const Real> apz_c = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[2]->const_array(mfi) : Array4<const Real>{};
         const Array4<const Real> vfrac_c = (ebfact.get_const_factory())->getVolFrac().const_array(mfi);
         const Array4<const EBCellFlag>& flag_w = (ebfact.get_w_const_factory())->getMultiEBCellFlagFab()[mfi].const_array();
@@ -519,53 +637,37 @@ void erf_substep_EB (int step, int nrk,
         const GpuArray<const Array4<Real>, AMREX_SPACEDIM>
             flx_arr{{AMREX_D_DECL(flux[0].array(), flux[1].array(), flux[2].array())}};
 
-        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            if (flag_c(i,j,k).isCovered()) {
+        // x- and y- fluxes of rho and (rho theta) for the flux registers (temp_rhs already holds
+        // the redistributed R^xy, computed from the same fluxes above)
+        if (l_reflux) {
+            ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+            {
+                if (flag_c(i,j,k).isCovered()) { return; }
 
-                temp_rhs_arr(i,j,k,Rho_comp) = zero;
-                temp_rhs_arr(i,j,k,RhoTheta_comp) = zero;
-                
-            } else {
-                
                 Real xflux_lo = (temp_cur_xmom_arr(i  ,j,k) - stage_xmom(i  ,j,k)) / mf_uy(i  ,j,0);
                 Real xflux_hi = (temp_cur_xmom_arr(i+1,j,k) - stage_xmom(i+1,j,k)) / mf_uy(i+1,j,0);
                 Real yflux_lo = (temp_cur_ymom_arr(i,j  ,k) - stage_ymom(i,j  ,k)) / mf_vx(i,j  ,0);
                 Real yflux_hi = (temp_cur_ymom_arr(i,j+1,k) - stage_ymom(i,j+1,k)) / mf_vx(i,j+1,0);
 
-                Real mfsq = mf_mx(i,j,0) * mf_my(i,j,0);
+                Real theta_t_x_hi = eb_face_avg(prim(i,j,k,0), prim(i+1,j,k,0), vfrac_c(i,j,k), vfrac_c(i+1,j,k));
+                Real theta_t_x_lo = eb_face_avg(prim(i,j,k,0), prim(i-1,j,k,0), vfrac_c(i,j,k), vfrac_c(i-1,j,k));
+                Real theta_t_y_hi = eb_face_avg(prim(i,j,k,0), prim(i,j+1,k,0), vfrac_c(i,j,k), vfrac_c(i,j+1,k));
+                Real theta_t_y_lo = eb_face_avg(prim(i,j,k,0), prim(i,j-1,k,0), vfrac_c(i,j,k), vfrac_c(i,j-1,k));
 
-                Real apx_hi = l_singlevalued ? apx_c(i+1,j,k) : one;
-                Real apx_lo = l_singlevalued ? apx_c(i  ,j,k) : one;
-                Real apy_hi = l_singlevalued ? apy_c(i,j+1,k) : one;
-                Real apy_lo = l_singlevalued ? apy_c(i,j  ,k) : one;
-
-                temp_rhs_arr(i,j,k,Rho_comp     ) = ( ( apx_hi * xflux_hi - apx_lo * xflux_lo ) * dxi * mfsq
-                                                    + ( apy_hi * yflux_hi - apy_lo * yflux_lo ) * dyi * mfsq ) / vfrac_c(i,j,k);
-
-                Real theta_t_x_hi  = ( vfrac_c(i,j,k) * prim(i,j,k,0) + vfrac_c(i+1,j,k) * prim(i+1,j,k,0) ) / (vfrac_c(i,j,k) + vfrac_c(i+1,j,k));
-                Real theta_t_x_lo  = ( vfrac_c(i,j,k) * prim(i,j,k,0) + vfrac_c(i-1,j,k) * prim(i-1,j,k,0) ) / (vfrac_c(i,j,k) + vfrac_c(i-1,j,k));
-                Real theta_t_y_hi  = ( vfrac_c(i,j,k) * prim(i,j,k,0) + vfrac_c(i,j+1,k) * prim(i,j+1,k,0) ) / (vfrac_c(i,j,k) + vfrac_c(i,j+1,k));
-                Real theta_t_y_lo  = ( vfrac_c(i,j,k) * prim(i,j,k,0) + vfrac_c(i,j-1,k) * prim(i,j-1,k,0) ) / (vfrac_c(i,j,k) + vfrac_c(i,j-1,k));
-
-                temp_rhs_arr(i,j,k,RhoTheta_comp) = (( apx_hi * xflux_hi * theta_t_x_hi - apx_lo * xflux_lo * theta_t_x_lo ) * dxi * mfsq +
-                                                     ( apy_hi * yflux_hi * theta_t_y_hi - apy_lo * yflux_lo * theta_t_y_lo ) * dyi * mfsq) / vfrac_c(i,j,k);
-
-                if (l_reflux) {
-                    (flx_arr[0])(i,j,k,0) = xflux_lo;
-                    (flx_arr[0])(i,j,k,1) = xflux_lo * theta_t_x_lo;
-                    (flx_arr[1])(i,j,k,0) = yflux_lo;
-                    (flx_arr[1])(i,j,k,1) = yflux_lo * theta_t_y_lo;
-                    if (i == vbx_hi.x) {
-                        (flx_arr[0])(i+1,j,k,0) = xflux_hi;
-                        (flx_arr[0])(i+1,j,k,1) = xflux_hi * theta_t_x_hi;
-                    }
-                    if (j == vbx_hi.y) {
-                        (flx_arr[1])(i,j+1,k,0) = yflux_hi;
-                        (flx_arr[1])(i,j+1,k,1) = yflux_hi * theta_t_y_hi;
-                    }
+                (flx_arr[0])(i,j,k,0) = xflux_lo;
+                (flx_arr[0])(i,j,k,1) = xflux_lo * theta_t_x_lo;
+                (flx_arr[1])(i,j,k,0) = yflux_lo;
+                (flx_arr[1])(i,j,k,1) = yflux_lo * theta_t_y_lo;
+                if (i == vbx_hi.x) {
+                    (flx_arr[0])(i+1,j,k,0) = xflux_hi;
+                    (flx_arr[0])(i+1,j,k,1) = xflux_hi * theta_t_x_hi;
                 }
-            }
-        });
+                if (j == vbx_hi.y) {
+                    (flx_arr[1])(i,j+1,k,0) = yflux_hi;
+                    (flx_arr[1])(i,j+1,k,1) = yflux_hi * theta_t_y_hi;
+                }
+            });
+        }
 
         Box bx_shrunk_in_k = bx;
         int klo = tbz.smallEnd(2);
@@ -626,7 +728,7 @@ void erf_substep_EB (int step, int nrk,
             Real R0_tmp = coeff_P * prev_drho_theta(i,j,k) + coeff_Q * prev_drho_theta(i,j,k-1)
                         - gravity * ( lam * old_drho_k + (one-lam) * old_drho_km1 );
 
-            // R^(1) (temp_rhs holds R^xy here)
+            // R^(1) (temp_rhs holds the redistributed R^xy here)
             Real R1_tmp =       lam  * gravity * ( temp_rhs_arr(i,j,k  ,Rho_comp) + beta_1 * divW_k
                                                  - slow_rhs_cons(i,j,k  ,Rho_comp) )
                         + (one-lam)  * gravity * ( temp_rhs_arr(i,j,k-1,Rho_comp) + beta_1 * divW_km1

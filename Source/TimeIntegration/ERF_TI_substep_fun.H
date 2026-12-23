@@ -150,6 +150,55 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
 
         bool l_use_moisture = ( solverChoice.moisture_type != MoistureType::None );
 
+        // EB: state redistribution of the slow RHS R^t, once per stage (at the first substep),
+        // over the stage step n_sub*dtau, as the no-substep path does over its step: rho and
+        // (rho theta) with the perturbation from the base state as the reference state, and the
+        // momenta on their staggered control volumes. The substeps then use the redistributed R^t.
+        if (solverChoice.terrain_type == TerrainType::EB && fast_step == 0)
+        {
+            BL_PROFILE("substep_fun_redistribute_slow_rhs");
+            const Real stage_dt = static_cast<Real>(n_sub * dtau);
+            const GpuArray<int, IntVars::NumTypes> ncomp_fast = {2,1,1,1};
+
+            Vector<MultiFab> dUdt(IntVars::NumTypes);
+            dUdt[IntVars::cons].define(ba, dm, ncomp_fast[IntVars::cons], S_slow_rhs[IntVars::cons].nGrow(),
+                                       MFInfo(), EBFactory(level));
+            for (int i = 1; i <= AMREX_SPACEDIM; ++i) {
+                dUdt[i].define(S_slow_rhs[i].boxArray(), S_slow_rhs[i].DistributionMap(),
+                               ncomp_fast[i], S_slow_rhs[i].nGrow());
+            }
+            for (int i = 0; i <= AMREX_SPACEDIM; ++i) {
+                // Ghost cells are read by redistribute_term, which operates on grown boxes; it
+                // fills the interior and periodic ones
+                MultiFab::Copy(dUdt[i], S_slow_rhs[i], 0, 0, ncomp_fast[i], S_slow_rhs[i].nGrow());
+                dUdt[i].setDomainBndry(bogus_large_value, 0, ncomp_fast[i], fine_geom);
+            }
+
+            BCRec const* bc_ptr_d = domain_bcs_type_d.data();
+            IntVect ngv_pert = S_old[IntVars::cons].nGrowVect();
+
+            // (rho - rho0, rho theta - rho0 theta0) at the start of the step (all components, as
+            // redistribute_term expects the state to have those of the result)
+            MultiFab S_pert_cons(ba, dm, S_old[IntVars::cons].nComp(), ngv_pert, MFInfo(), EBFactory(level));
+            MultiFab rt0(ba, dm, 1, ngv_pert, MFInfo(), EBFactory(level));
+            MultiFab::Copy(S_pert_cons, S_old[IntVars::cons], 0, 0, S_pert_cons.nComp(), ngv_pert);
+            MultiFab::Copy(rt0, base_state[level], BaseState::th0_comp, 0, 1, ngv_pert);
+            MultiFab::Multiply(rt0, base_state[level], BaseState::r0_comp, 0, 1, ngv_pert);
+            MultiFab::Subtract(S_pert_cons, base_state[level], BaseState::r0_comp, Rho_comp, 1, ngv_pert);
+            MultiFab::Subtract(S_pert_cons, rt0, 0, RhoTheta_comp, 1, ngv_pert);
+
+            // redistribute_term writes the first ncomp components of S_slow_rhs; the slow
+            // variables in the other components are left as they are
+            redistribute_term(ncomp_fast[IntVars::cons], fine_geom, S_slow_rhs[IntVars::cons], dUdt[IntVars::cons],
+                              S_pert_cons, EBFactory(level), bc_ptr_d, stage_dt);
+            redistribute_term(ncomp_fast[IntVars::xmom], fine_geom, S_slow_rhs[IntVars::xmom], dUdt[IntVars::xmom],
+                              S_old[IntVars::xmom], *(get_eb(level).get_u_const_factory()), bc_ptr_d, stage_dt, IntVars::xmom);
+            redistribute_term(ncomp_fast[IntVars::ymom], fine_geom, S_slow_rhs[IntVars::ymom], dUdt[IntVars::ymom],
+                              S_old[IntVars::ymom], *(get_eb(level).get_v_const_factory()), bc_ptr_d, stage_dt, IntVars::ymom);
+            redistribute_term(ncomp_fast[IntVars::zmom], fine_geom, S_slow_rhs[IntVars::zmom], dUdt[IntVars::zmom],
+                              S_old[IntVars::zmom], *(get_eb(level).get_w_const_factory()), bc_ptr_d, stage_dt, IntVars::zmom);
+        }
+
         if ( (fast_step == 0) || (solverChoice.terrain_type == TerrainType::MovingFittedMesh) )
         {
             if (solverChoice.terrain_type == TerrainType::EB) {
@@ -271,30 +320,6 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
 
         } else if (solverChoice.terrain_type == TerrainType::EB) {
 
-            // Save pre-substep fast vars for redistribution.
-            // For fast_step > 0, Svec_to_use aliases S_data (same data), so we always copy
-            // to ensure stable pre-substep reference for computing the per-substep increment.
-            const BoxArray&            ba_c = S_data[IntVars::cons].boxArray();
-            const BoxArray&            ba_u = S_data[IntVars::xmom].boxArray();
-            const BoxArray&            ba_v = S_data[IntVars::ymom].boxArray();
-            const BoxArray&            ba_w = S_data[IntVars::zmom].boxArray();
-            const DistributionMapping& dm   = S_data[IntVars::cons].DistributionMap();
-            const IntVect ngv_c = S_data[IntVars::cons].nGrowVect();
-            const IntVect ngv_u = S_data[IntVars::xmom].nGrowVect();
-            const IntVect ngv_v = S_data[IntVars::ymom].nGrowVect();
-            const IntVect ngv_w = S_data[IntVars::zmom].nGrowVect();
-            const int ncomp_fast_c = 2; // rho + rho_theta
-
-            // This will be needed for redistribution.
-            // MultiFab S_prev_cons(ba_c, dm, ncomp_fast_c, ngv_c, MFInfo(), EBFactory(level));
-            // MultiFab S_prev_xmom(ba_u, dm, 1, ngv_u);
-            // MultiFab S_prev_ymom(ba_v, dm, 1, ngv_v);
-            // MultiFab S_prev_zmom(ba_w, dm, 1, ngv_w);
-            // MultiFab::Copy(S_prev_cons, Svec_to_use[IntVars::cons], 0, 0, ncomp_fast_c, ngv_c);
-            // MultiFab::Copy(S_prev_xmom, Svec_to_use[IntVars::xmom], 0, 0, 1, ngv_u);
-            // MultiFab::Copy(S_prev_ymom, Svec_to_use[IntVars::ymom], 0, 0, 1, ngv_v);
-            // MultiFab::Copy(S_prev_zmom, Svec_to_use[IntVars::zmom], 0, 0, 1, ngv_w);
-
             erf_substep_EB(fast_step, nrk, level, finest_level,
                            S_slow_rhs, Svec_to_use, S_stage, S_prim, qt, pi_stage, fast_coeffs,
                            S_data, lagged_delta_rt[level], avg_xmom[level], avg_ymom[level], avg_zmom[level],
@@ -303,9 +328,7 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
                            dtau, beta_s, inv_fac, mapfac[level],
                            fr_as_crse, fr_as_fine, l_use_moisture, l_reflux, solverChoice.use_real_bcs,
                            (l_rayleigh_implicit) ? d_sinesq_stag_ptrs[level].data() : nullptr, l_damp_coef,
-                           cf_fluxes, lateral_walls, get_eb(level));
-
-            // Need to call redistribution here.
+                           cf_fluxes, lateral_walls, domain_bcs_type_d.data(), get_eb(level));
 
         } else {
 

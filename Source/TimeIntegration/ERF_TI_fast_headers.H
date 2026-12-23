@@ -191,6 +191,7 @@ void erf_substep_EB (int step, int nrk, int level, int finest_level,
                      const amrex::Real l_damp_coef,
                      const CFFaceFluxes& cf_fluxes,
                      const amrex::GpuArray<bool,4>& lateral_walls,
+                     const amrex::BCRec* bcrec_d,
                      const eb_& ebfact);
 
 /**
