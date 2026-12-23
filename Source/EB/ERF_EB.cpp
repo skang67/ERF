@@ -159,10 +159,11 @@ eb_::make_all_factories ([[maybe_unused]] int level,
 #endif
     Print() << "\nDone making EB factory at level = " << level << ".\n\n";
 
-    // Compute per-column first uncovered w-face index (m_k_terrain).
+    // Compute per-column first uncovered w-face index (m_k_terrain), for each grid.
     // For terrain-only EB, covered z-faces are contiguous from the bottom.
-    // m_k_terrain(i,j,0) = first k where flag_w is NOT covered.
-    // If the entire column is covered, sentinel = domain_hi_z + 2.
+    // m_k_terrain(i,j,0) = first k in [lo.z, hi.z+1] of the grid where flag_w is NOT covered,
+    // so it is lo.z when the terrain lies below the grid (grids split in z) and ghost faces
+    // are never used. If every face of the column in the grid is covered, sentinel = domain_hi_z + 2.
     {
         // Build a 2D (x,y) BoxArray from the cell-centered BA collapsed in z
         BoxArray ba2d = ba;
@@ -188,10 +189,10 @@ eb_::make_all_factories ([[maybe_unused]] int level,
             const auto& k_terr = m_k_terrain.array(mfi);
             const auto& flag_w = wflags[mfi].const_array();
 
-            // Get the full z-range from the w-factory's box for this MFIter
-            const Box& wbox = wflags[mfi].box();
-            const int klo = wbox.smallEnd(2);
-            const int khi = wbox.bigEnd(2);
+            // z-faces of this grid only (valid region, no ghost faces)
+            const Box& vbox = ba2d[mfi.index()];
+            const int klo = vbox.smallEnd(2);
+            const int khi = vbox.bigEnd(2) + 1;
 
             ParallelFor(bx2, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept
             {

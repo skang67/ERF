@@ -128,8 +128,9 @@ class eb_ {
                           int idim,
                           bool cover_zero_area_faces);
 
-    //! Per-column index of the first uncovered w-face (terrain-only EB).
-    //! For fully covered columns the value is domain_hi_z + 2 (sentinel).
+    //! Per-column index of the first uncovered w-face within each grid (terrain-only EB),
+    //! stored at k = 0. It lies in [lo.z, hi.z+1] of the grid, or is domain_hi_z + 2 (sentinel)
+    //! if the column is covered throughout the grid.
     const amrex::iMultiFab& get_k_terrain () const noexcept { return m_k_terrain; }
 
     #if USE_FC_FACTORY
