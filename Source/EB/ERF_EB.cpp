@@ -180,13 +180,16 @@ eb_::make_all_factories ([[maybe_unused]] int level,
         const int domhi_z = a_geom.Domain().bigEnd(2);
         const int sentinel = domhi_z + 2;
 
+        // w-face flags of whichever factory is active (native FC or eb_aux_)
+        const FabArray<EBCellFlagFab>& wflags = get_w_const_factory()->getMultiEBCellFlagFab();
+
         for (MFIter mfi(m_k_terrain, false); mfi.isValid(); ++mfi) {
             const Box& bx2 = mfi.validbox();
             const auto& k_terr = m_k_terrain.array(mfi);
-            const auto& flag_w = m_w_factory.getMultiEBCellFlagFab()[mfi].const_array();
+            const auto& flag_w = wflags[mfi].const_array();
 
             // Get the full z-range from the w-factory's box for this MFIter
-            const Box& wbox = m_w_factory.getMultiEBCellFlagFab()[mfi].box();
+            const Box& wbox = wflags[mfi].box();
             const int klo = wbox.smallEnd(2);
             const int khi = wbox.bigEnd(2);
 
