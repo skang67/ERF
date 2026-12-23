@@ -15,6 +15,33 @@ Real eb_face_avg (Real phi_lo, Real phi_hi, Real alpha_lo, Real alpha_hi) noexce
     Real asum = alpha_lo + alpha_hi;
     return (asum > zero) ? (alpha_lo * phi_lo + alpha_hi * phi_hi) / asum : zero;
 }
+
+/**
+ * Gradient times dx of a cell-centered value at the face between cells m1 (low side) and c0
+ * (high side), along one horizontal direction, with the same stencils as the slow step
+ * (compute_gradp_xy, EB branch). The values and covered flags are given for cells m3 ... p2.
+ *   - both cells open: centered, c0 - m1;
+ *   - c0 covered: one-sided from the low side, m3 - 3 m2 + 2 m1 if m2, m3 are open,
+ *     else m1 - m2 if m2 is open, else zero;
+ *   - m1 covered: the mirror image from the high side.
+ * Covered cells hold no value (theta_extrap is zero there), so a stencil never reaches one.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real eb_horiz_grad (Real t_m3, Real t_m2, Real t_m1, Real t_c0, Real t_p1, Real t_p2,
+                    bool cov_m3, bool cov_m2, bool cov_m1, bool cov_c0, bool cov_p1, bool cov_p2) noexcept
+{
+    if (cov_c0) {
+        if (!cov_m2 && !cov_m3) { return t_m3 - three*t_m2 + two*t_m1; }
+        if (!cov_m2)            { return t_m1 - t_m2; }
+        return zero;
+    }
+    if (cov_m1) {
+        if (!cov_p1 && !cov_p2) { return three*t_p1 - t_p2 - two*t_c0; }
+        if (!cov_p1)            { return t_p1 - t_c0; }
+        return zero;
+    }
+    return t_c0 - t_m1;
+}
 }
 
 /**
@@ -336,16 +363,14 @@ void erf_substep_EB (int step, int nrk,
                 } else {
 
                     // Gradient of Theta'' at the x-face: zero on the lateral domain faces with
-                    // real-data boundaries, one-sided next to a covered cell, centered otherwise
+                    // real-data boundaries, otherwise as in the slow step (eb_horiz_grad)
                     Real gpx = zero;
-                    if (l_real_bc && (level == 0) && (i == ilo || i == ihi)) {
-                        gpx = zero;
-                    } else if (flag_c(i,j,k).isCovered()) {
-                        gpx = (theta_extrap(i-3,j,k) - three*theta_extrap(i-2,j,k) + two*theta_extrap(i-1,j,k)) * dxi;
-                    } else if (flag_c(i-1,j,k).isCovered()) {
-                        gpx = (three*theta_extrap(i+1,j,k) - theta_extrap(i+2,j,k) - two*theta_extrap(i,j,k)) * dxi;
-                    } else {
-                        gpx = (theta_extrap(i,j,k) - theta_extrap(i-1,j,k)) * dxi;
+                    if (!(l_real_bc && (level == 0) && (i == ilo || i == ihi))) {
+                        gpx = eb_horiz_grad(theta_extrap(i-3,j,k), theta_extrap(i-2,j,k), theta_extrap(i-1,j,k),
+                                            theta_extrap(i  ,j,k), theta_extrap(i+1,j,k), theta_extrap(i+2,j,k),
+                                            flag_c(i-3,j,k).isCovered(), flag_c(i-2,j,k).isCovered(),
+                                            flag_c(i-1,j,k).isCovered(), flag_c(i  ,j,k).isCovered(),
+                                            flag_c(i+1,j,k).isCovered(), flag_c(i+2,j,k).isCovered()) * dxi;
                     }
                     gpx *= mf_ux(i,j,0);
 
@@ -376,14 +401,12 @@ void erf_substep_EB (int step, int nrk,
 
                     // Gradient of Theta'' at the y-face, as for the x-face
                     Real gpy = zero;
-                    if (l_real_bc && (level == 0) && (j == jlo || j == jhi)) {
-                        gpy = zero;
-                    } else if (flag_c(i,j,k).isCovered()) {
-                        gpy = (theta_extrap(i,j-3,k) - three*theta_extrap(i,j-2,k) + two*theta_extrap(i,j-1,k)) * dyi;
-                    } else if (flag_c(i,j-1,k).isCovered()) {
-                        gpy = (three*theta_extrap(i,j+1,k) - theta_extrap(i,j+2,k) - two*theta_extrap(i,j,k)) * dyi;
-                    } else {
-                        gpy = (theta_extrap(i,j,k) - theta_extrap(i,j-1,k)) * dyi;
+                    if (!(l_real_bc && (level == 0) && (j == jlo || j == jhi))) {
+                        gpy = eb_horiz_grad(theta_extrap(i,j-3,k), theta_extrap(i,j-2,k), theta_extrap(i,j-1,k),
+                                            theta_extrap(i,j  ,k), theta_extrap(i,j+1,k), theta_extrap(i,j+2,k),
+                                            flag_c(i,j-3,k).isCovered(), flag_c(i,j-2,k).isCovered(),
+                                            flag_c(i,j-1,k).isCovered(), flag_c(i,j  ,k).isCovered(),
+                                            flag_c(i,j+1,k).isCovered(), flag_c(i,j+2,k).isCovered()) * dyi;
                     }
                     gpy *= mf_vy(i,j,0);
 
