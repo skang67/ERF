@@ -81,9 +81,14 @@ void make_fast_coeffs_EB (int /*level*/,
         const Array4<const Real>& pi0_ca      = pi0->const_array(mfi);
         const Array4<const Real>& pi_stage_ca = pi_stage.const_array(mfi);
 
-        const Array4<const EBCellFlag> flag_w_arr =
-            ebfact.get_w_const_factory()->getMultiEBCellFlagFab()[mfi].const_array();
-        const Array4<const int> k_terr = ebfact.get_k_terrain().const_array(mfi);
+        EBCellFlagFab const& flag_c_fab = (ebfact.get_const_factory())->getMultiEBCellFlagFab()[mfi];
+        bool l_singlevalued = (flag_c_fab.getType(bx) == FabType::singlevalued);
+        const Array4<const EBCellFlag> flag_c  = flag_c_fab.const_array();
+        const Array4<const Real      > apz_c   = l_singlevalued ? (ebfact.get_const_factory())->getAreaFrac()[2]->const_array(mfi) : Array4<const Real>{};
+        const Array4<const Real      > vfrac_c = (ebfact.get_const_factory())->getVolFrac().const_array(mfi);
+        const Array4<const EBCellFlag> flag_w  = (ebfact.get_w_const_factory())->getMultiEBCellFlagFab()[mfi].const_array();
+        const Array4<const Real      > vfrac_w = (ebfact.get_w_const_factory())->getVolFrac().const_array(mfi);
+        const Array4<const int       > k_terr  = ebfact.get_k_terrain().const_array(mfi);
 
         FArrayBox gam_fab; gam_fab.resize(surroundingNodes(bx,2),1,The_Async_Arena());
 
@@ -94,17 +99,12 @@ void make_fast_coeffs_EB (int /*level*/,
         auto const& coeffQ_a = coeff_Q_mf.array(mfi);
         auto const& gam_a    = gam_fab.array();
 
-        // *********************************************************************
-
         Box bx_shrunk_in_k = bx;
         int klo = tbz.smallEnd(2);
         int khi = tbz.bigEnd(2);
         bx_shrunk_in_k.setSmall(2,klo+1);
         bx_shrunk_in_k.setBig(2,khi-1);
 
-        // Note that the notes use "g" to mean the magnitude of gravity, so it is positive
-        // We set grav_gpu[2] to be the vector component which is negative
-        // We define halfg to match the notes (which is why we take the absolute value)
         Real halfg = std::abs(myhalf * grav_gpu[2]);
 
         // ---- Compute A, B, C, P, Q coefficients ----
@@ -114,7 +114,7 @@ void make_fast_coeffs_EB (int /*level*/,
         ParallelFor(bx_shrunk_in_k, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
             // Covered z-face → identity row so the tridiagonal solver gives W=0
-            if (flag_w_arr(i,j,k).isCovered()) {
+            if (flag_w(i,j,k).isCovered()) {
                 coeffA_a(i,j,k) = zero;
                 coeffB_a(i,j,k) = one;
                 coeffC_a(i,j,k) = zero;
@@ -123,45 +123,60 @@ void make_fast_coeffs_EB (int /*level*/,
                 return;
             }
 
-            Real rhobar_lo =  r0_ca(i,j,k-1);
-            Real rhobar_hi =  r0_ca(i,j,k  );
-            Real pibar_lo  = pi0_ca(i,j,k-1);
-            Real pibar_hi  = pi0_ca(i,j,k  );
+            if (!flag_c(i,j,k).isCovered() && !flag_c(i,j,k-1).isCovered()) {
 
-            Real pi_c = myhalf * (pi_stage_ca(i,j,k-1) + pi_stage_ca(i,j,k));
+                Real rhobar_lo =  r0_ca(i,j,k-1);
+                Real rhobar_hi =  r0_ca(i,j,k  );
+                Real pibar_lo  = pi0_ca(i,j,k-1);
+                Real pibar_hi  = pi0_ca(i,j,k  );
 
-            Real qv_p = (l_use_moisture) ? prim(i,j,k  ,PrimQ1_comp) : zero;
-            Real qv_q = (l_use_moisture) ? prim(i,j,k-1,PrimQ1_comp) : zero;
+                Real wt_lo = vfrac_c(i,j,k-1) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
+                Real wt_hi = vfrac_c(i,j,k  ) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
+                
+                Real pi_c = wt_lo * pi_stage_ca(i,j,k-1) + wt_hi * pi_stage_ca(i,j,k);
 
-            // TODO: replace with EB-specific coefficient formulas
-            Real coeff_P = -Gamma * R_d * dzi * pi_c * (one + RvOverRd*qv_p)
-                        +  halfg * R_d * rhobar_hi * pi_stage_ca(i,j,k) /
-                        (  c_v * pibar_hi * stage_cons(i,j,k,RhoTheta_comp) );
+                Real qv_p = (l_use_moisture) ? prim(i,j,k  ,PrimQ1_comp) : zero;
+                Real qv_q = (l_use_moisture) ? prim(i,j,k-1,PrimQ1_comp) : zero;
 
-            Real coeff_Q = Gamma * R_d * dzi * pi_c * (one + RvOverRd*qv_q)
-                        + halfg * R_d * rhobar_lo * pi_stage_ca(i,j,k-1) /
-                        ( c_v  * pibar_lo * stage_cons(i,j,k-1,RhoTheta_comp) );
+                Real coeff_P = -Gamma * R_d * dzi * pi_c * (one + RvOverRd*qv_p)
+                            +  wt_hi * gravity * R_d * rhobar_hi * pi_stage_ca(i,j,k) /
+                            (  c_v * pibar_hi * stage_cons(i,j,k,RhoTheta_comp) );
 
-            coeffP_a(i,j,k) = coeff_P;
-            coeffQ_a(i,j,k) = coeff_Q;
+                Real coeff_Q = Gamma * R_d * dzi * pi_c * (one + RvOverRd*qv_q)
+                            + wt_lo * gravity * R_d * rhobar_lo * pi_stage_ca(i,j,k-1) /
+                            ( c_v  * pibar_lo * stage_cons(i,j,k-1,RhoTheta_comp) );
 
-            if (l_use_moisture) {
-                Real q = myhalf * ( prim(i,j,k,PrimQ1_comp) + prim(i,j,k-1,PrimQ1_comp)
-                                  + prim(i,j,k,PrimQ2_comp) + prim(i,j,k-1,PrimQ2_comp) );
-                coeff_P /= (one + q);
-                coeff_Q /= (one + q);
+                coeffP_a(i,j,k) = coeff_P;
+                coeffQ_a(i,j,k) = coeff_Q;
+
+                if (l_use_moisture) {
+                    Real q = ( wt_hi * prim(i,j,k,PrimQ1_comp) + wt_lo * prim(i,j,k-1,PrimQ1_comp)
+                             + wt_hi * prim(i,j,k,PrimQ2_comp) + wt_lo * prim(i,j,k-1,PrimQ2_comp) );
+                    coeff_P /= (one + q);
+                    coeff_Q /= (one + q);
+                }
+
+                Real theta_t_lo  = ( vfrac_c(i,j,k-2) * prim(i,j,k-2,PrimTheta_comp) 
+                                   + vfrac_c(i,j,k-1) * prim(i,j,k-1,PrimTheta_comp) )
+                                   / (vfrac_c(i,j,k-2) + vfrac_c(i,j,k-1));                
+                Real theta_t_hi  = ( vfrac_c(i,j,k  ) * prim(i,j,k  ,PrimTheta_comp) 
+                                   + vfrac_c(i,j,k+1) * prim(i,j,k+1,PrimTheta_comp) ) 
+                                   / (vfrac_c(i,j,k  ) + vfrac_c(i,j,k+1));
+                Real theta_t_mid = wt_lo * prim(i,j,k-1,PrimTheta_comp) + wt_hi * prim(i,j,k  ,PrimTheta_comp);
+
+                Real apz_km1 = l_singlevalued ? apz_c(i,j,k-1) : one;
+                Real apz_k   = l_singlevalued ? apz_c(i  ,j,k) : one;
+                Real apz_kp1 = l_singlevalued ? apz_c(i,j,k+1) : one;
+
+                Real D = dtau * dtau * beta_2 * beta_2 * dzi;
+                coeffA_a(i,j,k) = apz_km1 / vfrac_c(i,j,k-1) * D * ( wt_lo * gravity - coeff_Q * theta_t_lo );
+                coeffC_a(i,j,k) = apz_kp1 / vfrac_c(i,j,k  ) * D * (-wt_hi * gravity + coeff_P * theta_t_hi );
+
+                // coeffB_a(i,j,k) = one + apz_k * D * ( coeff_Q - coeff_P) * theta_t_mid;
+                coeffB_a(i,j,k) = one + apz_k * D * ( (  wt_hi * gravity - coeff_P * theta_t_mid) / vfrac_c(i,j,k  )
+                                                    + (- wt_lo * gravity + coeff_Q * theta_t_mid) / vfrac_c(i,j,k-1) );
+
             }
-
-            Real theta_t_lo  = myhalf * ( prim(i,j,k-2,PrimTheta_comp) + prim(i,j,k-1,PrimTheta_comp) );
-            Real theta_t_mid = myhalf * ( prim(i,j,k-1,PrimTheta_comp) + prim(i,j,k  ,PrimTheta_comp) );
-            Real theta_t_hi  = myhalf * ( prim(i,j,k  ,PrimTheta_comp) + prim(i,j,k+1,PrimTheta_comp) );
-
-            // TODO: replace with EB-specific A, B, C formulas
-            Real D = dtau * dtau * beta_2 * beta_2 * dzi;
-            coeffA_a(i,j,k) = D * ( halfg - coeff_Q * theta_t_lo );
-            coeffC_a(i,j,k) = D * (-halfg + coeff_P * theta_t_hi );
-
-            coeffB_a(i,j,k) = one + D * (coeff_Q - coeff_P) * theta_t_mid;
         });
 
         // ---- LU factorization (variable-length per column) ----
