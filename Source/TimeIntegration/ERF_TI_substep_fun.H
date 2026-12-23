@@ -153,11 +153,9 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
         if ( (fast_step == 0) || (solverChoice.terrain_type == TerrainType::MovingFittedMesh) )
         {
             if (solverChoice.terrain_type == TerrainType::EB) {
-                MultiFab pi_hse(base_state[level], make_alias, BaseState::pi0_comp, 1);
-                MultiFab* pi0 = &pi_hse;
                 make_fast_coeffs_EB(level, fast_coeffs, S_stage, S_prim, pi_stage, fine_geom,
                                     l_use_moisture, solverChoice.gravity, solverChoice.c_p,
-                                    r0, pi0, dtau, beta_s, phys_bc_type, get_eb(level));
+                                    dtau, beta_s, phys_bc_type, get_eb(level));
             } else {
                 make_fast_coeffs(level, fast_coeffs, S_stage, S_prim, pi_stage, fine_geom,
                                  l_use_moisture, SolverChoice::mesh_type, solverChoice.gravity, solverChoice.c_p,

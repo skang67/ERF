@@ -227,8 +227,6 @@ void make_fast_coeffs_EB (int level,
                           const amrex::Geometry geom,
                           bool use_moisture,
                           amrex::Real gravity, amrex::Real c_p,
-                          const amrex::MultiFab* r0,
-                          const amrex::MultiFab* pi0,
                           amrex::Real dtau, amrex::Real beta_s,
                           amrex::GpuArray<ERF_BC, AMREX_SPACEDIM*2>& phys_bc_type,
                           const eb_& ebfact);
