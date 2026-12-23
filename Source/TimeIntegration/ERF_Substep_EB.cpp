@@ -136,7 +136,9 @@ void erf_substep_EB (int step, int nrk,
     MultiFab     coeff_Q_mf(fast_coeffs, make_alias, 4, 1);
 
 
-    MultiFab extrap(S_data[IntVars::cons].boxArray(),S_data[IntVars::cons].DistributionMap(),1,1);
+    // 3 ghost cells for the one-sided horizontal pressure gradient next to covered cells (reaches i-3)
+    MultiFab extrap(S_data[IntVars::cons].boxArray(),S_data[IntVars::cons].DistributionMap(),1,3);
+    extrap.setVal(zero);
     MultiFab temp_rhs(S_stage_data[IntVars::zmom].boxArray(),S_stage_data[IntVars::zmom].DistributionMap(),2,0);
     MultiFab temp_cur_xmom(S_stage_data[IntVars::xmom].boxArray(),S_stage_data[IntVars::xmom].DistributionMap(),1,0);
     MultiFab temp_cur_ymom(S_stage_data[IntVars::ymom].boxArray(),S_stage_data[IntVars::ymom].DistributionMap(),1,0);
@@ -220,6 +222,9 @@ void erf_substep_EB (int step, int nrk,
             }
         });
     } // mfi
+
+    // Fill the outer ghost cells of extrap from neighboring grids
+    extrap.FillBoundary(geom.periodicity());
 
     // *************************************************************************
     // Update x- and y-momenta (EB-guarded)
