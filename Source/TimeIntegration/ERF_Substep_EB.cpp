@@ -57,8 +57,12 @@ Real eb_face_avg (Real phi_lo, Real phi_hi, Real alpha_lo, Real alpha_hi) noexce
  * @param[inout]  fr_as_fine YAFluxRegister at level l-1 / l interface
  * @param[in   ]  l_use_moisture whether moisture is active
  * @param[in   ]  l_reflux should we add fluxes to the FluxRegisters?
+ * @param[in   ]  l_real_bc real-data lateral boundaries: zero horizontal pressure gradient on the
+ *                lateral domain faces at level 0
  * @param[in   ]  sinesq_stag_d Rayleigh damping profile on the w-faces (nullptr if not used)
  * @param[in   ]  l_damp_coef Rayleigh damping coefficient
+ * @param[inout]  cf_fluxes coarse/fine face fluxes: recorded here on a coarse level, imposed on a fine one
+ * @param[in   ]  lateral_walls whether the xlo, xhi, ylo and yhi faces are walls (zero normal velocity)
  * @param[in   ]  ebfact EB factories (cell-centered and staggered)
  */
 void erf_substep_EB (int step, int nrk,
@@ -89,8 +93,11 @@ void erf_substep_EB (int step, int nrk,
                      YAFluxRegister* fr_as_fine,
                      bool l_use_moisture,
                      bool l_reflux,
+                     bool l_real_bc,
                      const amrex::Real* sinesq_stag_d,
                      const Real l_damp_coef,
+                     const CFFaceFluxes& cf_fluxes,
+                     const GpuArray<bool,4>& lateral_walls,
                      const eb_& ebfact)
 {
     //
@@ -118,6 +125,19 @@ void erf_substep_EB (int step, int nrk,
     const Box& domain = geom.Domain();
     auto const domlo  = lbound(domain);
     auto const domhi  = ubound(domain);
+
+    // Lateral faces of the domain
+    int ilo = domlo.x;
+    int ihi = domhi.x + 1;
+    int jlo = domlo.y;
+    int jhi = domhi.y + 1;
+
+    // As in erf_substep_NS, the normal momentum on a lateral wall face (slip, no-slip, symmetry
+    // or surface layer) is kept at its stage value, so no mass passes through the wall
+    const bool wall_xlo = lateral_walls[0];
+    const bool wall_xhi = lateral_walls[1];
+    const bool wall_ylo = lateral_walls[2];
+    const bool wall_yhi = lateral_walls[3];
 
     const auto& ba = S_stage_data[IntVars::cons].boxArray();
     const auto& dm = S_stage_data[IntVars::cons].DistributionMap();
@@ -281,6 +301,7 @@ void erf_substep_EB (int step, int nrk,
                     temp_cur_xmom_arr(i,j,k) = stage_xmom(i,j,k);
                 } else {
                     Real new_drho_u = dtau * slow_rhs_rho_u(i,j,k) + dtau * xmom_src_arr(i,j,k);
+                    if ((wall_xlo && i == ilo) || (wall_xhi && i == ihi)) { new_drho_u = zero; }
                     avg_xmom_arr(i,j,k) += facinv * new_drho_u;
                     temp_cur_xmom_arr(i,j,k) = stage_xmom(i,j,k) + new_drho_u;                    
                 }
@@ -292,6 +313,7 @@ void erf_substep_EB (int step, int nrk,
                     temp_cur_ymom_arr(i,j,k) = stage_ymom(i,j,k);
                 } else {
                     Real new_drho_v = dtau * slow_rhs_rho_v(i,j,k) + dtau * ymom_src_arr(i,j,k);
+                    if ((wall_ylo && j == jlo) || (wall_yhi && j == jhi)) { new_drho_v = zero; }
                     avg_ymom_arr(i,j,k) += facinv * new_drho_v;
                     temp_cur_ymom_arr(i,j,k) = stage_ymom(i,j,k) + new_drho_v;
                 }
@@ -307,9 +329,12 @@ void erf_substep_EB (int step, int nrk,
 
                 } else {
 
-                    // Extrapolate theta to x-faces
+                    // Gradient of Theta'' at the x-face: zero on the lateral domain faces with
+                    // real-data boundaries, one-sided next to a covered cell, centered otherwise
                     Real gpx = zero;
-                    if (flag_c(i,j,k).isCovered()) {
+                    if (l_real_bc && (level == 0) && (i == ilo || i == ihi)) {
+                        gpx = zero;
+                    } else if (flag_c(i,j,k).isCovered()) {
                         gpx = (theta_extrap(i-3,j,k) - three*theta_extrap(i-2,j,k) + two*theta_extrap(i-1,j,k)) * dxi;
                     } else if (flag_c(i-1,j,k).isCovered()) {
                         gpx = (three*theta_extrap(i+1,j,k) - theta_extrap(i+2,j,k) - two*theta_extrap(i,j,k)) * dxi;
@@ -328,6 +353,7 @@ void erf_substep_EB (int step, int nrk,
                     Real new_drho_u = prev_xmom(i,j,k) - stage_xmom(i,j,k)
                                     + dtau * fast_rhs_rho_u + dtau * slow_rhs_rho_u(i,j,k)
                                     + dtau * xmom_src_arr(i,j,k);
+                    if ((wall_xlo && i == ilo) || (wall_xhi && i == ihi)) { new_drho_u = zero; }
 
                     avg_xmom_arr(i,j,k) += facinv * new_drho_u;
                     temp_cur_xmom_arr(i,j,k) = stage_xmom(i,j,k) + new_drho_u;
@@ -342,9 +368,11 @@ void erf_substep_EB (int step, int nrk,
 
                 } else {
 
-                    // Extrapolate theta to y-faces
+                    // Gradient of Theta'' at the y-face, as for the x-face
                     Real gpy = zero;
-                    if (flag_c(i,j,k).isCovered()) {
+                    if (l_real_bc && (level == 0) && (j == jlo || j == jhi)) {
+                        gpy = zero;
+                    } else if (flag_c(i,j,k).isCovered()) {
                         gpy = (theta_extrap(i,j-3,k) - three*theta_extrap(i,j-2,k) + two*theta_extrap(i,j-1,k)) * dyi;
                     } else if (flag_c(i,j-1,k).isCovered()) {
                         gpy = (three*theta_extrap(i,j+1,k) - theta_extrap(i,j+2,k) - two*theta_extrap(i,j,k)) * dyi;
@@ -363,12 +391,52 @@ void erf_substep_EB (int step, int nrk,
                     Real new_drho_v = prev_ymom(i,j,k) - stage_ymom(i,j,k)
                                     + dtau * fast_rhs_rho_v + dtau * slow_rhs_rho_v(i,j,k)
                                     + dtau * ymom_src_arr(i,j,k);
+                    if ((wall_ylo && j == jlo) || (wall_yhi && j == jhi)) { new_drho_v = zero; }
 
                     avg_ymom_arr(i,j,k) += facinv * new_drho_v;
                     temp_cur_ymom_arr(i,j,k) = stage_ymom(i,j,k) + new_drho_v;
                 }
             });
         } // nrk > 0 and/or step > 0
+
+        // On the coarse/fine faces of a fine level, the coarse level's flux over this substep
+        // (CFFaceFluxes) in place of the level's own; covered faces are left unchanged
+        const Array4<const Real>& mf_uy = mapfac[MapFacType::u_y]->const_array(mfi);
+        const Array4<const Real>& mf_vx = mapfac[MapFacType::v_x]->const_array(mfi);
+        for (int dir = 0; dir < 2; ++dir) {
+            if (!cf_fluxes.tgt[dir]) { continue; }
+            const Box& fbx = (dir == 0) ? tbx : tby;
+            const Array4<const Real>& tgt = cf_fluxes.tgt[dir]->const_array(mfi);
+            const Array4<Real>& cur = (dir == 0) ? temp_cur_xmom_arr : temp_cur_ymom_arr;
+            const Array4<Real>& avg = (dir == 0) ? avg_xmom_arr      : avg_ymom_arr;
+            const Array4<const Real>& mf = (dir == 0) ? mf_uy : mf_vx;
+            const Array4<const EBCellFlag>& flag_f = (dir == 0) ? flag_u : flag_v;
+            ParallelFor(fbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            {
+                if (flag_f(i,j,k).isCovered()) { return; }
+                // The floor keeps the division valid where an optimized CPU build evaluates the
+                // branch on faces that do not take it (as in erf_substep_NS)
+                const Real m = amrex::max(mf(i,j,0), std::numeric_limits<Real>::min());
+                if (tgt(i,j,k,1) > myhalf) {
+                    Real new_mom = tgt(i,j,k,0) * m;
+                    avg(i,j,k) += facinv * (new_mom - cur(i,j,k));
+                    cur(i,j,k)  = new_mom;
+                }
+            });
+        }
+
+        // On a coarse level, the flux each face applied over this substep
+        for (int dir = 0; dir < 2; ++dir) {
+            if (!cf_fluxes.rec[dir]) { continue; }
+            const Box& fbx = (dir == 0) ? tbx : tby;
+            const Array4<Real>& rec = cf_fluxes.rec[dir]->array(mfi);
+            const Array4<const Real>& cur = (dir == 0) ? temp_cur_xmom_arr : temp_cur_ymom_arr;
+            const Array4<const Real>& mf  = (dir == 0) ? mf_uy : mf_vx;
+            ParallelFor(fbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            {
+                rec(i,j,k) = cur(i,j,k) / mf(i,j,0);
+            });
+        }
     } //mfi
 
     // *************************************************************************
@@ -595,6 +663,22 @@ void erf_substep_EB (int step, int nrk,
                               + dtau * zmom_src_arr(i,j,hi.z+1);
         }); // b2d
 
+        // (rho w) on the coarse/fine faces of a fine level at the end of this substep, from the
+        // coarse level (open faces only)
+        if (cf_fluxes.tgt_w) {
+            const Array4<const Real>& tgt   = cf_fluxes.tgt[2]->const_array(mfi);
+            const Array4<const Real>& tgt_w = cf_fluxes.tgt_w->const_array(mfi);
+            ParallelFor(b2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
+            {
+                if (tgt(i,j,lo.z,1) > myhalf && !flag_w(i,j,lo.z).isCovered()) {
+                    RHS_a(i,j,lo.z) = tgt_w(i,j,lo.z) - stage_zmom(i,j,lo.z);
+                }
+                if (tgt(i,j,hi.z+1,1) > myhalf && !flag_w(i,j,hi.z+1).isCovered()) {
+                    RHS_a(i,j,hi.z+1) = tgt_w(i,j,hi.z+1) - stage_zmom(i,j,hi.z+1);
+                }
+            });
+        }
+
         // *********************************************************************
         // Tridiagonal solve for W'' -- variable-length columns (terrain-only EB)
         //
@@ -652,13 +736,18 @@ void erf_substep_EB (int step, int nrk,
         } // k_min <= hi.z+1
 #endif
 
-        // (rho w) at the end of the substep on the open faces (covered faces keep their value)
+        // (rho w) at the end of the substep on the open faces (covered faces keep their value).
+        // A coarse/fine face whose (rho w) is imposed from the coarse level is not damped: the
+        // coarse level has damped it already, and it must match the record
+        const bool has_tgt_w = (cf_fluxes.tgt_w != nullptr);
+        const Array4<const Real> tgt_flag = (has_tgt_w) ? cf_fluxes.tgt[2]->const_array(mfi) : Array4<const Real>{};
         ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
             if (!flag_w(i,j,k).isCovered()) {
                 cur_zmom(i,j,k) = stage_zmom(i,j,k) + soln_a(i,j,k);
+                const bool imposed = has_tgt_w && (tgt_flag(i,j,k,1) > myhalf);
                 // Every face but the ground, as in erf_substep_NS
-                if (l_rayleigh_impl_for_w && k > domlo.z) {
+                if (l_rayleigh_impl_for_w && k > domlo.z && !imposed) {
                     cur_zmom(i,j,k) /= (one + l_damp_coef * dtau * sinesq_stag_d[k]);
                 }
             }
@@ -672,12 +761,32 @@ void erf_substep_EB (int step, int nrk,
         // with the same volume-weighted thetahat^t as the tridiagonal system
         // *********************************************************************
         const Array4<Real>& prev_drho_w = Delta_rho_w.array(mfi);
+        const bool has_tgt_z = (cf_fluxes.tgt[2] != nullptr);
+        const bool has_rec_z = (cf_fluxes.rec[2] != nullptr);
+        const Array4<const Real> tgt_z = (has_tgt_z) ? cf_fluxes.tgt[2]->const_array(mfi) : Array4<const Real>{};
+        const Array4<      Real> rec_z = (has_rec_z) ? cf_fluxes.rec[2]->array(mfi)       : Array4<Real>{};
         ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
             if (flag_c(i,j,k).isCovered()) { return; }
 
             Real zflux_lo = beta_2 * soln_a(i,j,k  ) + beta_1 * prev_drho_w(i,j,k  );
             Real zflux_hi = beta_2 * soln_a(i,j,k+1) + beta_1 * prev_drho_w(i,j,k+1);
+
+            // On the coarse/fine faces of a fine level, the coarse level's flux over this substep
+            if (has_tgt_z) {
+                Real mfsq_t = mf_mx(i,j,0) * mf_my(i,j,0);
+                if (tgt_z(i,j,k  ,1) > myhalf) { zflux_lo = tgt_z(i,j,k  ,0) * mfsq_t - stage_zmom(i,j,k  ); }
+                if (tgt_z(i,j,k+1,1) > myhalf) { zflux_hi = tgt_z(i,j,k+1,0) * mfsq_t - stage_zmom(i,j,k+1); }
+            }
+
+            // On a coarse level, the flux each face applied over this substep
+            if (has_rec_z) {
+                Real mfsq_r = mf_mx(i,j,0) * mf_my(i,j,0);
+                rec_z(i,j,k) = (zflux_lo + stage_zmom(i,j,k)) / mfsq_r;
+                if (k == vbx_hi.z) {
+                    rec_z(i,j,k+1) = (zflux_hi + stage_zmom(i,j,k+1)) / mfsq_r;
+                }
+            }
 
             Real theta_t_lo = eb_face_avg(prim(i,j,k-1,PrimTheta_comp), prim(i,j,k  ,PrimTheta_comp),
                                           vfrac_c(i,j,k-1), vfrac_c(i,j,k  ));
