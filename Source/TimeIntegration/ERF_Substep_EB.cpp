@@ -781,7 +781,9 @@ void erf_substep_EB (int step, int nrk,
 
         if (l_reflux) {
             int strt_comp_reflux = 0;
-            int  num_comp_reflux = 1;
+            // rho and (rho theta), as in erf_substep_NS; with EB only (rho theta) is refluxed, since the
+            // coarse/fine faces of a fine level carry the coarse mass flux (see ERF::synchronize_with_finer)
+            int  num_comp_reflux = 2;
             if (level < finest_level) {
                 fr_as_crse->CrseAdd(mfi,
                     {{AMREX_D_DECL(&(flux[0]), &(flux[1]), &(flux[2]))}},
