@@ -469,11 +469,12 @@ void erf_substep_EB (int step, int nrk,
             }
         });
 
+        // EB: shrink domain only at the top
         Box bx_shrunk_in_k = bx;
-        int klo = tbz.smallEnd(2);
         int khi = tbz.bigEnd(2);
-        bx_shrunk_in_k.setSmall(2,klo+1);
         bx_shrunk_in_k.setBig(2,khi-1);
+        // int klo = tbz.smallEnd(2);
+        // bx_shrunk_in_k.setSmall(2,klo+1);
 
         // *********************************************************************
         // Build RHS for vertical tridiagonal solve (interior faces)
@@ -489,7 +490,8 @@ void erf_substep_EB (int step, int nrk,
                 
             } else {
 
-                Real theta_t_hi = ( vfrac_c(i,j,k  ) * prim(i,j,k  ,PrimTheta_comp) + vfrac_c(i,j,k+1) * prim(i,j,k+1,PrimTheta_comp) ) 
+                Real theta_t_hi = ( vfrac_c(i,j,k  ) * prim(i,j,k  ,PrimTheta_comp) 
+                                  + vfrac_c(i,j,k+1) * prim(i,j,k+1,PrimTheta_comp) ) 
                                 / (vfrac_c(i,j,k  ) + vfrac_c(i,j,k+1));
 
                 Real Omega_kp1 = prev_zmom(i,j,k+1) - stage_zmom(i,j,k+1);
@@ -504,18 +506,19 @@ void erf_substep_EB (int step, int nrk,
                 Real R0_tmp = zero;
                 Real R1_tmp = zero;
 
+                // Interpolate the vertical pressure gradient
                 if (!flag_c(i,j,k).isCovered() && !flag_c(i,j,k-1).isCovered()) {
-                    // Interpolate the vertical pressure gradient
+                    
 
-                    Real wt_hi = vfrac_c(i,j,k  ) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
                     Real wt_lo = vfrac_c(i,j,k-1) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
+                    Real wt_hi = vfrac_c(i,j,k  ) / (vfrac_c(i,j,k) + vfrac_c(i,j,k-1));
 
-                    Real q = (l_use_moisture) ? (wt_hi * qt_arr(i,j,k) + wt_lo * qt_arr(i,j,k-1)) : zero;
+                    Real coeff_P = coeffP_a(i,j,k);
+                    Real coeff_Q = coeffQ_a(i,j,k);
 
-                    Real coeff_P = coeffP_a(i,j,k) / (one + q);
-                    Real coeff_Q = coeffQ_a(i,j,k) / (one + q);
-
-                    Real theta_t_lo  = ( vfrac_c(i,j,k-2) * prim(i,j,k-2,PrimTheta_comp) + vfrac_c(i,j,k-1) * prim(i,j,k-1,PrimTheta_comp) ) / (vfrac_c(i,j,k-2) + vfrac_c(i,j,k-1));
+                    Real theta_t_lo  = ( vfrac_c(i,j,k-2) * prim(i,j,k-2,PrimTheta_comp) 
+                                       + vfrac_c(i,j,k-1) * prim(i,j,k-1,PrimTheta_comp) ) 
+                                       / (vfrac_c(i,j,k-2) + vfrac_c(i,j,k-1));
                     Real theta_t_mid = wt_lo * prim(i,j,k-1,PrimTheta_comp) + wt_hi * prim(i,j,k  ,PrimTheta_comp);
 
                     Real Omega_km1 = prev_zmom(i,j,k-1) - stage_zmom(i,j,k-1);
@@ -527,41 +530,27 @@ void erf_substep_EB (int step, int nrk,
                     
                     Real apz_km1 = l_singlevalued ? apz_c(i,j,k-1) : one;
 
-                    R1_tmp = wt_hi * gravity * ( temp_rhs_arr(i,j,k  ,Rho_comp) - slow_rhs_cons(i,j,k  ,Rho_comp)  
+                    R1_tmp =  wt_hi * gravity * ( temp_rhs_arr(i,j,k  ,Rho_comp) - slow_rhs_cons(i,j,k  ,Rho_comp) 
                                                 + beta_1 * dz_inv / vfrac_w(i,j,k) * ( apz_kp1 * Omega_kp1 - apz_k * Omega_k ) )                                    
-                            + wt_lo * gravity * ( temp_rhs_arr(i,j,k-1,Rho_comp) - slow_rhs_cons(i,j,k-1,Rho_comp) ) 
-                                            + beta_1 * dz_inv / vfrac_w(i,j,k-1) * ( apz_k * Omega_k - apz_km1 * Omega_km1 )
+                            + wt_lo * gravity * ( temp_rhs_arr(i,j,k-1,Rho_comp) - slow_rhs_cons(i,j,k-1,Rho_comp)
+                                            + beta_1 * dz_inv / vfrac_w(i,j,k-1) * ( apz_k * Omega_k - apz_km1 * Omega_km1 ) )
                             + coeff_P * (slow_rhs_cons(i,j,k  ,RhoTheta_comp) - temp_rhs_arr(i,j,k  ,RhoTheta_comp)
-                                        - beta_1 * dz_inv / vfrac_w(i,j,k) * ( apz_kp1 * Omega_kp1 * theta_t_hi 
-                                                                            - apz_k   * Omega_k   * theta_t_mid ) )
+                                        - beta_1 * dz_inv / vfrac_w(i,j,k  ) * ( apz_kp1 * Omega_kp1 * theta_t_hi 
+                                                                               - apz_k   * Omega_k   * theta_t_mid ) )
                             + coeff_Q * (slow_rhs_cons(i,j,k-1,RhoTheta_comp) - temp_rhs_arr(i,j,k-1,RhoTheta_comp)
-                                        - beta_1 * dz_inv / vfrac_w(i,j,k-1) * ( apz_k * Omega_k   * theta_t_mid 
-                                                                            - apz_km1 * Omega_km1 * theta_t_lo ) );
-                } else if (!flag_c(i,j,k).isCovered() && !flag_c(i,j,k-1).isCovered()) {
-                    // Extrapolate the vertical pressure gradient
-
-                    Real q = (l_use_moisture) ? qt_arr(i,j,k) : zero;
-
-                    Real coeff_O = coeffQ_a(i,j,k) / (one + q); // Save coefficient O in Q container
-                    Real coeff_P = coeffP_a(i,j,k) / (one + q);
+                                        - beta_1 * dz_inv / vfrac_w(i,j,k-1) * ( apz_k   * Omega_k   * theta_t_mid 
+                                                                               - apz_km1 * Omega_km1 * theta_t_lo ) );
+                } else {
                     
-                    Real theta_t_hihi = ( vfrac_c(i,j,k+1) * prim(i,j,k+1,PrimTheta_comp) + vfrac_c(i,j,k+2) * prim(i,j,k+2,PrimTheta_comp) ) / (vfrac_c(i,j,k+1) + vfrac_c(i,j,k+2));
                     Real theta_t_mid  = prim(i,j,k,PrimTheta_comp);
-
-                    Real Omega_kp2 = prev_zmom(i,j,k+2) - stage_zmom(i,j,k+2);
                     
-                    R0_tmp = coeff_O * prev_drho_theta(i,j,k+1) + coeff_P * prev_drho_theta(i,j,k) - gravity * old_drho_k;
-
-                    Real apz_kp2 = l_singlevalued ? apz_c(i,j,k+2) : one;
+                    R0_tmp = prev_drho_theta(i,j,k) - gravity * old_drho_k;
 
                     R1_tmp = gravity * ( temp_rhs_arr(i,j,k,Rho_comp) - slow_rhs_cons(i,j,k,Rho_comp)  
                                             + beta_1 * dz_inv / vfrac_w(i,j,k) * ( apz_kp1 * Omega_kp1 - apz_k * Omega_k ) )                                    
-                            + coeff_O * (slow_rhs_cons(i,j,k+1,RhoTheta_comp) - temp_rhs_arr(i,j,k+1,RhoTheta_comp)
-                                        - beta_1 * dz_inv / vfrac_w(i,j,k+1) * ( apz_kp2 * Omega_kp2 * theta_t_hihi
-                                                                                - apz_kp1 * Omega_kp1 * theta_t_hi ) )
-                            + coeff_P * (slow_rhs_cons(i,j,k  ,RhoTheta_comp) - temp_rhs_arr(i,j,k  ,RhoTheta_comp)
+                            + (slow_rhs_cons(i,j,k  ,RhoTheta_comp) - temp_rhs_arr(i,j,k  ,RhoTheta_comp)
                                         - beta_1 * dz_inv / vfrac_w(i,j,k  ) * ( apz_kp1 * Omega_kp1 * theta_t_hi 
-                                                                                - apz_k   * Omega_k   * theta_t_mid ) );
+                                                                                - apz_k  * Omega_k   * theta_t_mid ) );
                 }
 
                 RHS_a(i,j,k) = Omega_k + dtau * (slow_rhs_rho_w(i,j,k) + R0_tmp + dtau * beta_2 * R1_tmp + zmom_src_arr(i,j,k));
@@ -577,14 +566,13 @@ void erf_substep_EB (int step, int nrk,
         // Boundary faces (domain lo/hi of tile)
         ParallelFor(b2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
         {
-            // EB: covered domain-boundary z-faces get RHS = 0
-            if (flag_w(i,j,lo.z).isCovered()) {
-                RHS_a(i,j,lo.z) = zero;
-            } else {
-                RHS_a(i,j,lo.z) = prev_zmom(i,j,lo.z) - stage_zmom(i,j,lo.z)
-                                 + dtau * slow_rhs_rho_w(i,j,lo.z)
-                                 + dtau * zmom_src_arr(i,j,lo.z);
-            }
+            // if (flag_w(i,j,lo.z).isCovered()) {
+            //     RHS_a(i,j,lo.z) = zero;
+            // } else {
+            //     RHS_a(i,j,lo.z) = prev_zmom(i,j,lo.z) - stage_zmom(i,j,lo.z)
+            //                      + dtau * slow_rhs_rho_w(i,j,lo.z)
+            //                      + dtau * zmom_src_arr(i,j,lo.z);
+            // }
 
             if (flag_w(i,j,hi.z+1).isCovered()) {
                 RHS_a(i,j,hi.z+1) = zero;
